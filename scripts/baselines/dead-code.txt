@@ -132,9 +132,7 @@ vision.rs: function resolve_named_target
 vision.rs: struct ScreenEmailContext
 voice_catalog.rs: function find_by_kokoro_voice
 voice_catalog.rs: function read_manifest
-voice_profile.rs: method acceptance_threshold
 voice_profile.rs: method delete
 voice_profile.rs: method implicit_enroll
-voice_profile.rs: method num_embeddings
 wakeword_oww.rs: function verify_transcript
 youtube_center.rs: constant ACTIONS

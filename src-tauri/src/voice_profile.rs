@@ -173,6 +173,7 @@ pub struct VoiceProfile {
 
 impl VoiceProfile {
     /// Create a new empty voice profile with legacy 96-dim defaults.
+    #[cfg(test)] // only the tests build a profile without a model id
     pub fn new(threshold: f32) -> Self {
         Self::new_with_model(threshold, None, None, default_model_id(), LEGACY_OWW_DIM)
     }
@@ -298,6 +299,7 @@ impl VoiceProfile {
 
     /// Acceptance threshold configured by enrollment.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn acceptance_threshold(&self) -> f32 {
         self.threshold
     }
@@ -319,6 +321,7 @@ impl VoiceProfile {
 
     /// Get the number of enrolled embeddings.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn num_embeddings(&self) -> usize {
         self.embeddings.len()
     }
@@ -645,6 +648,7 @@ impl SpeakerVerifier {
     }
 
     /// Enroll a speaker using the provided embedding vectors (legacy 96-dim wrapper).
+    #[cfg(test)]
     pub fn enroll(
         &mut self,
         embeddings: Vec<Vec<f32>>,
@@ -725,6 +729,7 @@ impl SpeakerVerifier {
     /// Verify a speaker embedding against the enrolled profile.
     /// Returns (similarity, is_verified).
     /// If no valid profile is enrolled, verification fails closed.
+    #[cfg(test)]
     pub fn verify(&self, embedding: &[f32]) -> (f32, bool) {
         self.verify_for_model(embedding, None)
     }

@@ -5128,7 +5128,8 @@ pub(crate) fn enrollment_embeddings_with_model(
 
 /// Enrollment uses exactly the normalization, shape, reset and pooling used
 /// for live speaker checks, rather than sending raw mel output to the model.
-#[cfg(not(feature = "mock-wake"))]
+// Test-only since enrollment moved to enrollment_embeddings_with_model.
+#[cfg(all(test, not(feature = "mock-wake")))]
 pub(crate) fn enrollment_embeddings(resource_dir: &std::path::Path, clips: &[Vec<f32>]) -> anyhow::Result<Vec<Vec<f32>>> {
     Ok(enrollment_embeddings_with_model(resource_dir, clips)?.embeddings)
 }
@@ -5157,7 +5158,7 @@ pub(crate) fn speaker_embeddings_each(_resource_dir: &std::path::Path, _clips: &
     anyhow::bail!("Speaker embeddings are unavailable in a mock-wake build")
 }
 
-#[cfg(feature = "mock-wake")]
+#[cfg(all(test, feature = "mock-wake"))]
 pub(crate) fn enrollment_embeddings(_resource_dir: &std::path::Path, _clips: &[Vec<f32>]) -> anyhow::Result<Vec<Vec<f32>>> {
     anyhow::bail!("Voice enrollment is unavailable in a mock-wake build")
 }
