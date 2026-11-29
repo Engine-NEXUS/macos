@@ -1329,15 +1329,7 @@ pub(crate) fn finish_sidebar<R: Runtime>(
     #[cfg(target_os = "windows")]
     crate::dwm_corners::round_corners(win);
     #[cfg(target_os = "macos")]
-    {
-        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-        let _ = apply_vibrancy(
-            win,
-            NSVisualEffectMaterial::Sidebar,
-            Some(NSVisualEffectState::Active),
-            Some(20.0),
-        );
-    }
+    crate::dyn_windows::apply_sidebar_vibrancy(win);
     let _ = app.emit(
         "sidebar:set_view",
         serde_json::json!({ "view": view, "dock": dock }),

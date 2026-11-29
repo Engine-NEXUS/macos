@@ -38,6 +38,8 @@ const WATCHDOG_POLL_MS: u64 = 500;
 /// A baseline file older than this is ignored at startup (the user has likely moved the slider since).
 const BASELINE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const BASELINE_FILE: &str = "volume_baseline.json";
+/// The system volume differs from the level NEXUS set by more than this: the user moved the slider (volume keys step 1/16).
+const USER_MOVED_EPS: f32 = 0.03;
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -74,6 +76,10 @@ struct State {
     /// Bumped by every acquire and every scheduled restore; a timer only fires if unchanged.
     restore_gen: u64,
     watchdog_running: bool,
+    /// The level we set for TTS while we own the volume.
+    applied: Option<f32>,
+    /// The user moved the volume while NEXUS spoke: speak at this level for the rest of the run, and never restore over it.
+    user_level: Option<f32>,
 }
 
 pub struct Controller {
@@ -142,9 +148,9 @@ impl Controller {
             .map(|d| d.join(BASELINE_FILE))
     }
 
-    fn persist_baseline(&self, value: f32) {
+    fn persist_baseline(&self, value: f32, applied: f32) {
         if let Some(p) = self.baseline_path() {
-            let body = format!("{{\"value\":{value},\"ts\":{}}}", now_millis());
+            let body = format!("{{\"value\":{value},\"applied\":{applied},\"ts\":{}}}", now_millis());
             if let Err(e) = std::fs::write(&p, body) {
                 tracing::warn!("volume: could not persist baseline: {e}");
             }
@@ -169,11 +175,24 @@ impl Controller {
     }
 
     /// Restore the original volume and forget the baseline. Caller holds the state lock.
+    /// The current volume, when the user has moved it away from the level we set.
+    fn user_moved(&self, st: &State) -> Option<f32> {
+        let applied = st.applied?;
+        let cur = self.backend.get().ok()?;
+        ((cur - applied).abs() > USER_MOVED_EPS).then_some(cur)
+    }
+
     fn do_restore(&self, st: &mut State) {
         if let Some(b) = st.baseline.take() {
-            tracing::info!("[VOL] restoring original volume {:.2}", b);
-            let _ = self.backend.set(b);
+            if let Some(cur) = self.user_moved(st) {
+                tracing::info!("[VOL] volume changed to {:.2} while speaking; keeping it", cur);
+                st.user_level = Some(cur);
+            } else {
+                tracing::info!("[VOL] restoring original volume {:.2}", b);
+                let _ = self.backend.set(b);
+            }
         }
+        st.applied = None;
         self.clear_baseline_file();
     }
 
@@ -183,11 +202,21 @@ impl Controller {
         st.restore_gen = st.restore_gen.wrapping_add(1); // cancel any pending restore
         self.heartbeat();
 
+        if st.baseline.is_some() {
+            // Mid-reply: the user moved the slider during the last sentence. Their level wins, now and after.
+            if let Some(cur) = self.user_moved(&st) {
+                tracing::info!("[VOL] volume changed to {:.2} while speaking; speaking at it from now on", cur);
+                st.user_level = Some(cur);
+                st.baseline = Some(cur);
+                self.persist_baseline(cur, cur);
+            }
+        }
+        let tts_volume = st.user_level.unwrap_or(tts_volume);
         if st.baseline.is_none() {
             match self.backend.get() {
                 Ok(cur) => {
                     st.baseline = Some(cur);
-                    self.persist_baseline(cur);
+                    self.persist_baseline(cur, tts_volume);
                     tracing::info!("[VOL] saved original {:.2}, setting {:.2} for TTS", cur, tts_volume);
                 }
                 Err(e) => {
@@ -199,11 +228,13 @@ impl Controller {
         }
         if let Err(e) = self.backend.set(tts_volume) {
             tracing::warn!("[VOL] failed to set TTS volume: {e}");
+            st.applied = None;
             if st.count == 0 {
                 self.do_restore(&mut st);
             }
             return None;
         }
+        st.applied = Some(tts_volume);
         st.count += 1;
         tracing::debug!("[VOL] acquire epoch={} count={}", st.epoch, st.count);
         let epoch = st.epoch;
@@ -310,6 +341,13 @@ impl Controller {
             return;
         }
         let value = (value as f32).clamp(0.0, 1.0);
+        // Only undo our own level: if the volume is no longer what that run set, the user has moved it since.
+        if let (Some(applied), Ok(cur)) = (v.get("applied").and_then(|x| x.as_f64()), self.backend.get()) {
+            if (cur - applied as f32).abs() > USER_MOVED_EPS {
+                tracing::info!("[VOL] previous run left a saved volume, but you have changed it since; leaving {:.2}", cur);
+                return;
+            }
+        }
         tracing::info!("[VOL] previous run did not restore the volume; restoring {:.2}", value);
         let _ = self.backend.set(value);
     }
@@ -863,6 +901,38 @@ mod tests {
         c2.set_baseline_dir(dir.clone());
         c2.recover_from_crash();
         assert!(near(fake2.now(), 0.25), "volume not restored after a crash");
+        assert!(!dir.join(BASELINE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_volume_change_during_speech_is_kept() {
+        let (fake, c) = rig(0.50);
+        let lease = c.acquire(0.75).unwrap();
+        *fake.vol.lock().unwrap() = 0.30; // the user turns it down mid-sentence
+        let next = c.acquire(0.75).unwrap(); // next sentence of the same reply
+        assert!(near(fake.now(), 0.30), "the next sentence raised the volume again");
+        drop(lease);
+        drop(next);
+        sleep(250);
+        assert!(near(fake.now(), 0.30), "restore went back over the user's level");
+        drop(c.acquire(0.75).unwrap()); // a later reply speaks at the user's level
+        assert!(near(fake.now(), 0.30));
+    }
+
+    #[test]
+    fn crash_recovery_leaves_a_volume_the_user_changed() {
+        let dir = std::env::temp_dir().join(format!("nexus_vol_moved_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let (_fake, c) = rig(0.25);
+            c.set_baseline_dir(dir.clone());
+            std::mem::forget(c.acquire(0.70).unwrap());
+        }
+        let (fake2, c2) = rig(0.40); // the user set 40% before NEXUS started again
+        c2.set_baseline_dir(dir.clone());
+        c2.recover_from_crash();
+        assert!(near(fake2.now(), 0.40), "startup overrode the user's volume");
         assert!(!dir.join(BASELINE_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

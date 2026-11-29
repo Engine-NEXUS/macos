@@ -120,13 +120,23 @@ function Avatar({ a, size }: { a: HubAccount; size: number }) {
 
 function Row({ icon, title, sub, onClick, right }: { icon: ReactNode; title: string; sub: string; onClick?: () => void; right?: ReactNode }) {
   return (
-    <div className={`hx-row ${onClick ? "hx-row--tap" : ""}`} onClick={onClick} role={onClick ? "button" : undefined}>
+    <div
+      className={`hx-row ${onClick ? "hx-row--tap" : ""}`}
+      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={onClick ? (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onClick()) : undefined}
+    >
       <span className="hx-row-icon">{icon}</span>
       <span className="hx-row-text">
         <span className="hx-row-title">{title}</span>
         <span className="hx-row-sub">{sub}</span>
       </span>
-      {right ?? <span className="hx-chevron" aria-hidden="true">›</span>}
+      {right ?? (
+        <svg className="hx-chevron" width="7" height="12" viewBox="0 0 7 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M1 1l5 5-5 5" />
+        </svg>
+      )}
     </div>
   );
 }
@@ -226,25 +236,33 @@ export function HubHome({ acc, insights: _insights, themeMode, onTheme: _onTheme
       </div>
 
       {/* ── Settings Navigation ── */}
-      <Row icon={ICONS.advanced} title="Features" sub="Switch every feature on or off" onClick={() => onOpen("features")} />
-      <Row icon={ICONS.key} title="API Keys & Models" sub="Groq, Gemini & Providers" onClick={() => onOpen("keys")} />
-      <Row icon={ICONS.vault} title="Memory Core" sub="Vault & Cloud Recall" onClick={() => onOpen("memory")} />
-      <Row icon={ICONS.shield} title="Actions & Permissions" sub="Safety & Boundaries" onClick={() => onOpen("actions")} />
-      <Row icon={ICONS.bell} title="Alerts & History" sub="Notification Center & Controls" onClick={() => onOpen("alerts")} />
-      <Row icon={ICONS.plug} title="Device Links" sub="Laptop Mesh" onClick={() => onOpen("device-links")} />
-      <Row icon={ICONS.clock} title="Activity Manager" sub="Daily and weekly app usage" onClick={() => onOpen("activity")} />
-      <Row icon={ICONS.orb} title="Orb Designs" sub="What the orb shows" onClick={() => onOpen("display")} />
-      <Row icon={ICONS.audio} title="Audio & Personas" sub="Voices & Earcons" onClick={() => onOpen("audio")} />
-      <Row icon={ICONS.display} title="Display & Position" sub="Notch & Aura" onClick={() => onOpen("display")} />
-      <Row icon={ICONS.plug} title="MCP Integrations" sub="Tools & Bridges" onClick={() => onOpen("connections")} />
-      <Row icon={ICONS.advanced} title="Advanced" sub="Diagnostics & Auth" onClick={() => onOpen("advanced")} />
-
-      <Row
-        icon={ICONS.theme}
-        title="Appearance"
-        sub={themeMode === "dark" ? "Pitch Dark · Themes & FX" : "Pure White · Themes & FX"}
-        onClick={() => onOpen("appearance")}
-      />
+      {/* Groups are layout-neutral on Windows (display: contents) and a grouped inset list on macOS (hub.css). */}
+      <div className="hx-group">
+        <Row icon={ICONS.advanced} title="Features" sub="Switch every feature on or off" onClick={() => onOpen("features")} />
+        <Row icon={ICONS.key} title="API Keys & Models" sub="Groq, Gemini & Providers" onClick={() => onOpen("keys")} />
+        <Row icon={ICONS.vault} title="Memory Core" sub="Vault & Cloud Recall" onClick={() => onOpen("memory")} />
+        <Row icon={ICONS.shield} title="Actions & Permissions" sub="Safety & Boundaries" onClick={() => onOpen("actions")} />
+      </div>
+      <div className="hx-group">
+        <Row icon={ICONS.bell} title="Alerts & History" sub="Notification Center & Controls" onClick={() => onOpen("alerts")} />
+        <Row icon={ICONS.plug} title="Device Links" sub="Laptop Mesh" onClick={() => onOpen("device-links")} />
+        <Row icon={ICONS.clock} title="Activity Manager" sub="Daily and weekly app usage" onClick={() => onOpen("activity")} />
+      </div>
+      <div className="hx-group">
+        <Row icon={ICONS.orb} title="Orb Designs" sub="What the orb shows" onClick={() => onOpen("display")} />
+        <Row icon={ICONS.audio} title="Audio & Personas" sub="Voices & Earcons" onClick={() => onOpen("audio")} />
+        <Row icon={ICONS.display} title="Display & Position" sub="Notch & Aura" onClick={() => onOpen("display")} />
+        <Row
+          icon={ICONS.theme}
+          title="Appearance"
+          sub={themeMode === "dark" ? "Pitch Dark · Themes & FX" : "Pure White · Themes & FX"}
+          onClick={() => onOpen("appearance")}
+        />
+      </div>
+      <div className="hx-group">
+        <Row icon={ICONS.plug} title="MCP Integrations" sub="Tools & Bridges" onClick={() => onOpen("connections")} />
+        <Row icon={ICONS.advanced} title="Advanced" sub="Diagnostics & Auth" onClick={() => onOpen("advanced")} />
+      </div>
     </div>
   );
 }

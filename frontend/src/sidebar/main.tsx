@@ -5,6 +5,9 @@ import { UnifiedSidebar } from "./UnifiedSidebar";
 
 initBrowserDevMocks();
 
+// macOS-only styling hooks (Command Hub grouped list over the native vibrancy material).
+if (/Mac/i.test(navigator.userAgent)) document.documentElement.dataset.platform = "mac";
+
 // View styles — all four views live in this ONE window now.
 import "./sidebar.css";
 import "./coderabbit.css";

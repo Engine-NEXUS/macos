@@ -2703,3 +2703,146 @@
   min-width: 0;
   margin-right: 8px;
 }
+
+/* ── macOS ───────────────────────────────────────────────────────────
+   On a Mac the sidebar window sits on the native NSVisualEffectView "Sidebar" material (dyn_windows.rs), so the
+   Hub lets it through and reads as a grouped inset list, like System Settings. sidebar/main.tsx sets
+   data-platform="mac"; nothing here applies on Windows or Linux, where .hx-group is layout-neutral. */
+.hx-group {
+  display: contents;
+}
+.hx-chevron {
+  flex: none;
+}
+.hx-row--tap:focus-visible {
+  outline: 2px solid var(--ui-focus-ring);
+  outline-offset: 2px;
+}
+
+:root[data-platform="mac"] {
+  --hx-mac-fill: color-mix(in srgb, var(--ui-surface-card) 58%, transparent);
+  --hx-mac-hairline: color-mix(in srgb, var(--ui-text-primary) 11%, transparent);
+  --hx-mac-tint: color-mix(in srgb, var(--ui-text-primary) 7%, transparent);
+}
+:root[data-platform="mac"] .unified-shell {
+  background: transparent;
+  border-left: 0;
+}
+:root[data-platform="mac"] .hx {
+  /* Translucent over the material; the 20px radius matches the NSVisualEffectView corner radius. */
+  background: color-mix(in srgb, var(--ui-surface-app) 38%, transparent);
+  border: 0.5px solid var(--hx-mac-hairline);
+  border-radius: 20px;
+  box-shadow: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+}
+:root[data-platform="mac"][data-theme="light"] .hx {
+  background: color-mix(in srgb, var(--ui-surface-app) 62%, transparent);
+}
+:root[data-platform="mac"] .hx-header {
+  border-bottom-color: transparent;
+  padding: 14px 16px 8px;
+}
+:root[data-platform="mac"] .hx-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+:root[data-platform="mac"] .hx-header-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--hx-mac-tint);
+  color: var(--hx-dim);
+}
+:root[data-platform="mac"] .hx-header-btn:hover {
+  background: color-mix(in srgb, var(--ui-text-primary) 13%, transparent);
+  color: var(--hx-text);
+}
+:root[data-platform="mac"] .hx-header-btn:active {
+  transform: scale(0.94);
+}
+:root[data-platform="mac"] .hx-header-btn:focus-visible {
+  outline: 2px solid var(--ui-focus-ring);
+  outline-offset: 2px;
+}
+:root[data-platform="mac"] .hx-scroll {
+  padding: 6px 16px 20px;
+}
+:root[data-platform="mac"] .hx-page {
+  gap: 18px;
+}
+:root[data-platform="mac"] .hx-card,
+:root[data-platform="mac"] .hx-group {
+  background: var(--hx-mac-fill);
+  border: 0;
+  border-radius: 10px;
+  box-shadow: 0 0 0 0.5px var(--hx-mac-hairline);
+}
+:root[data-platform="mac"] .hx-group {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+:root[data-platform="mac"] .hx-group > .hx-row {
+  position: relative;
+  min-height: 46px;
+  padding: 7px 12px 7px 10px;
+  gap: 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+/* Hairline separators start at the text column, as in System Settings. */
+:root[data-platform="mac"] .hx-group > .hx-row + .hx-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 46px;
+  right: 0;
+  border-top: 0.5px solid var(--hx-mac-hairline);
+}
+:root[data-platform="mac"] .hx-group > .hx-row--tap:hover {
+  background: var(--hx-mac-tint);
+}
+:root[data-platform="mac"] .hx-group > .hx-row--tap:active {
+  background: color-mix(in srgb, var(--ui-text-primary) 12%, transparent);
+}
+:root[data-platform="mac"] .hx-group > .hx-row--tap:focus-visible {
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+:root[data-platform="mac"] .hx-group .hx-row-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--ui-text-primary) 17%, transparent),
+    color-mix(in srgb, var(--ui-text-primary) 10%, transparent)
+  );
+  box-shadow: inset 0 0 0 0.5px var(--hx-mac-hairline);
+  opacity: 1;
+}
+:root[data-platform="mac"] .hx-group .hx-row-icon svg {
+  width: 15px;
+  height: 15px;
+}
+:root[data-platform="mac"] .hx-group .hx-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.003em;
+}
+:root[data-platform="mac"] .hx-group .hx-row-sub {
+  font-size: 11px;
+  margin-top: 1px;
+}
+:root[data-platform="mac"] .hx-group .hx-chevron {
+  width: 6px;
+  height: 10px;
+  color: var(--hx-faint);
+}

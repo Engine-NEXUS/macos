@@ -24,6 +24,9 @@ import { useAssistant } from "../store/assistant";
 import { DockIcon } from "../sidebar/kit/DockButtons";
 import { applyThemePreference, normalizePreference, resolveThemeMode, type ThemePreference } from "../sidebar/theme";
 import "./hub/hub.css";
+
+/** macOS gets icon header controls; hub.css keys its grouped-list styles off data-platform (sidebar/main.tsx). */
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 import { HubHome, type HubPage } from "./hub/HubHome";
 import { FeaturesPage } from "./hub/FeaturesPage";
 import { ApiKeysPage } from "./hub/ApiKeysPage";
@@ -462,12 +465,24 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
       <header className="hx-header" data-tauri-drag-region>
         <div className="hx-header-left" data-tauri-drag-region>
           {page === "home" ? (
-            <button type="button" className="hx-header-btn" onClick={() => invoke("hide_settings_sidebar").catch(() => {})}>
-              Close
+            <button type="button" className="hx-header-btn" aria-label="Close Command Hub" onClick={() => invoke("hide_settings_sidebar").catch(() => {})}>
+              {IS_MAC ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                  <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" />
+                </svg>
+              ) : (
+                "Close"
+              )}
             </button>
           ) : (
-            <button type="button" className="hx-header-btn" onClick={() => setPage("home")}>
-              ‹ Back
+            <button type="button" className="hx-header-btn" aria-label="Back" onClick={() => setPage("home")}>
+              {IS_MAC ? (
+                <svg width="8" height="13" viewBox="0 0 8 13" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M6.5 1.5l-5 5 5 5" />
+                </svg>
+              ) : (
+                "‹ Back"
+              )}
             </button>
           )}
         </div>

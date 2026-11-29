@@ -159,6 +159,8 @@ A monochrome ink-on-black palette with one blue accent and functional status col
 
 **The Solid Theme Rule.** Themed windows use opaque `--ui-surface-*` tokens (`--nx-glass-blur: none`). Stage chips and cards stay solid dark in both themes.
 
+**The Mac Material Exception.** On macOS only (`data-platform="mac"`, set in `sidebar/main.tsx`), the Command Hub lets the native NSVisualEffectView Sidebar material through: the panel is the app surface at 38% (62% in light) over the blurred material, group fills at 58%, its corner radius is 20px to match the material view, and its rows sit in grouped inset lists (10px radius, 0.5px hairlines inset to the text column, graphite icon tiles). On Windows and Linux `.hx-group` is `display: contents`, so the Hub stays solid there.
+
 ## Typography
 
 **Body and Display Font:** the platform UI stack `--nx-font` (-apple-system, Segoe UI, Inter, Roboto).

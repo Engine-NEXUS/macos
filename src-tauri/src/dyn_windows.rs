@@ -279,18 +279,30 @@ pub fn get_or_create_window<R: Runtime>(
         if config.label == "sidebar" {
             // NOTE: loading-indicator deliberately does NOT get vibrancy —
             // it must be fully transparent with no blur (per user spec).
-            use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-            let _ = apply_vibrancy(
-                &win,
-                NSVisualEffectMaterial::Sidebar,
-                Some(NSVisualEffectState::Active),
-                Some(20.0),
-            );
+            apply_sidebar_vibrancy(&win);
         }
     }
 
     tracing::info!("dyn_windows: '{}' window created", config.label);
     Ok(win)
+}
+
+/// Put the native Sidebar material behind the Command Hub (its CSS is translucent on macOS, see hub.css).
+/// AppKit only accepts this on the main thread; windows are created and shown from hotkey/IPC threads, where
+/// `apply_vibrancy` returns `NotMainThread` and the panel used to show the desktop through it unblurred.
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_sidebar_vibrancy<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    let w = win.clone();
+    let queued = win.run_on_main_thread(move || {
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+        match apply_vibrancy(&w, NSVisualEffectMaterial::Sidebar, Some(NSVisualEffectState::Active), Some(20.0)) {
+            Ok(()) => tracing::info!("vibrancy: sidebar material applied"),
+            Err(e) => tracing::warn!("vibrancy: sidebar material failed: {e}"),
+        }
+    });
+    if let Err(e) = queued {
+        tracing::warn!("vibrancy: could not reach the main thread: {e}");
+    }
 }
 
 /// Destroy a window and its WebView2 process tree.
