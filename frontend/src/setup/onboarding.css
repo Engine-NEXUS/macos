@@ -50,9 +50,9 @@
   pointer-events: auto;
   background: radial-gradient(
     circle at var(--spot-x) var(--spot-y),
-    rgba(6, 6, 8, 0) var(--spot-r),
-    rgba(6, 6, 8, calc(var(--veil-a) * 0.7)) calc(var(--spot-r) + var(--spot-soft)),
-    rgba(6, 6, 8, var(--veil-a)) calc(var(--spot-r) + var(--spot-soft) * 3)
+    transparent var(--spot-r),
+    color-mix(in srgb, var(--stage-veil) calc(var(--veil-a) * 70%), transparent) calc(var(--spot-r) + var(--spot-soft)),
+    color-mix(in srgb, var(--stage-veil) calc(var(--veil-a) * 100%), transparent) calc(var(--spot-r) + var(--spot-soft) * 3)
   );
   transition: --spot-r 900ms var(--ob-ease), --spot-soft 900ms var(--ob-ease), --veil-a 700ms ease;
 }
@@ -61,8 +61,8 @@
 .ob-ring {
   position: fixed;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 48px rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--stage-ring-edge);
+  box-shadow: var(--stage-ring-shadow);
   pointer-events: none;
   transition: opacity 500ms ease, transform 700ms var(--ob-ease), border-color 300ms ease;
 }
@@ -104,7 +104,7 @@
   background: var(--ob-card);
   border: 1px solid var(--ob-line);
   border-radius: 10px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--stage-coach-shadow);
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
@@ -501,7 +501,7 @@
   height: 16px;
   border-radius: 50%;
   background: var(--ob-card);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--stage-knob-shadow);
   transition: transform 220ms var(--ob-ease);
 }
 .ob-toggle input:checked + .ob-switch { background: var(--ui-success-solid); }

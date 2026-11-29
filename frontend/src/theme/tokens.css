@@ -171,6 +171,13 @@
   /* The orb pouch: black in Dark, near-white in Light, like the classic capsule (the particles turn to black ink in Light). */
   --orb-surface:         #000000;
   --stage-shadow-lg:     0 10px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.14);
+  /* First-run onboarding drawn over the desktop (setup/onboarding.css): the veil tint, the ring at the orb, and the
+     depth of the coach card and the switch knob. Dark in every theme, like the other stage surfaces. */
+  --stage-veil:          #060608;
+  --stage-ring-edge:     rgba(255, 255, 255, 0.55);
+  --stage-ring-shadow:   0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 48px rgba(0, 0, 0, 0.45);
+  --stage-coach-shadow:  0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --stage-knob-shadow:   0 1px 3px rgba(0, 0, 0, 0.35);
   /* The Agent Island code pane: a darker well with a small fixed syntax palette and diff colours (always dark,
      like every stage surface). */
   /* the reminder card is black and white in every theme */
