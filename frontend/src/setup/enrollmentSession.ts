@@ -44,6 +44,14 @@ export function enrollmentDelay(ms: number, signal: AbortSignal): Promise<void> 
 }
 
 export const ENROLLMENT_PHRASES = [
-  "Nexus", "Hey Nexus", "OK Nexus", "Nexus", "Hey Nexus",
-  "OK Nexus", "Nexus", "Hey Nexus", "OK Nexus", "Nexus",
+  "Nexus, how's the weather today?",
+  "Hey Nexus, send a quick message.",
+  "OK Nexus, set a timer for three minutes.",
+  "Hey Nexus, check my notifications.",
+  "Nexus, play some music please.",
+  "OK Nexus, open my calendar.",
+  "Nexus, what time is it?",
+  "Hey Nexus, turn up the volume.",
+  "OK Nexus, read my latest email.",
+  "Nexus, remind me in ten minutes.",
 ] as const;

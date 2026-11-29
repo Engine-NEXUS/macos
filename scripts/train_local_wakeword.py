@@ -86,6 +86,44 @@ def torch_parts():
             h = self.relu2(self.layernorm2(self.layer2(h)))
             return self.last_layer(h)
 
+    class ConvAttentionClassifier(nn.Module):
+        """Temporal Conv1D + multi-head self-attention head over (B, 16, 96) OWW features.
+
+        Preserves the exact [batch, 16, 96] -> [batch, 1] ONNX contract used by wakeword_oww.rs,
+        while modeling phoneme order across the 16 frames (livekit-wakeword architecture).
+        """
+
+        def __init__(self, feat_dim=96, hidden_dim=96, num_heads=4, dropout=0.1):
+            super().__init__()
+            assert hidden_dim % num_heads == 0
+            self.hidden_dim = hidden_dim
+            self.num_heads = num_heads
+            self.head_dim = hidden_dim // num_heads
+            self.conv = nn.Conv1d(feat_dim, hidden_dim, kernel_size=3, padding=1)
+            self.ln1 = nn.LayerNorm(hidden_dim)
+            self.act = nn.GELU()
+            self.qkv = nn.Linear(hidden_dim, hidden_dim * 3)
+            self.proj = nn.Linear(hidden_dim, hidden_dim)
+            self.drop = nn.Dropout(dropout)
+            self.ln2 = nn.LayerNorm(hidden_dim)
+            self.head = nn.Linear(hidden_dim, 1)
+            nn.init.constant_(self.head.bias, -4.0)
+
+        def forward(self, x):
+            # x: (B, 16, 96)
+            h = self.conv(x.transpose(1, 2)).transpose(1, 2)
+            h = self.act(self.ln1(h))
+            b, t, c = h.shape
+            qkv = self.qkv(h).view(b, t, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv[0], qkv[1], qkv[2]
+            scale = float(self.head_dim) ** -0.5
+            attn = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * scale, dim=-1)
+            attn = self.drop(attn)
+            ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, t, c)
+            h = self.ln2(h + self.drop(self.proj(ctx)))
+            pooled = h.mean(dim=1)
+            return self.head(pooled)
+
     class BinaryFocalLoss(nn.Module):
         def __init__(self, gamma=2.0, pos_weight=1.5):
             super().__init__()
@@ -105,7 +143,7 @@ def torch_parts():
         def forward(self, x):
             return torch.sigmoid(self.base(x))
 
-    return torch, nn, OwwClassifier, BinaryFocalLoss, SigmoidExportWrapper
+    return torch, nn, OwwClassifier, ConvAttentionClassifier, BinaryFocalLoss, SigmoidExportWrapper
 
 
 def butter_bandpass(lowcut, highcut, fs=L.SR, order=3):
@@ -246,6 +284,8 @@ def main(argv=None):
     ap.add_argument("--mine-cap", type=int, default=20000)
     ap.add_argument("--hard-neg-repeat", type=int, default=3)
     ap.add_argument("--out", default=str(OWW_DIR / "nexus.candidate.onnx"))
+    ap.add_argument("--arch", choices=["conv_attention", "mlp"], default="conv_attention",
+                    help="classifier head architecture (default: conv_attention)")
     ap.add_argument("--promote", action="store_true", help="replace the shipped nexus.onnx with the candidate")
     ap.add_argument("--dry-run", action="store_true", help="extract + split + report counts; no training, no torch")
     ap.add_argument("--skip-audit-gate", action="store_true", help="train even though flagged clips are unreviewed (recorded)")
@@ -297,7 +337,7 @@ def main(argv=None):
     origins = {}
     for f in pos_files:
         origins[A.provenance(Path(f).name)] = origins.get(A.provenance(Path(f).name), 0) + 1
-    report = {"seed": args.seed, "threshold": thr, "recordings": {"positive": pc, "speech_negative": sc},
+    report = {"seed": args.seed, "arch": args.arch, "threshold": thr, "recordings": {"positive": pc, "speech_negative": sc},
               "positive_origins": origins, "sealed_owner_recordings": n_sealed,
               "negative_pool_files_for_mining": len(pool_files),
               "audit_gate": {"ok": gate_ok, "message": gate_msg, "skipped": bool(not gate_ok and args.skip_audit_gate)},
@@ -324,13 +364,13 @@ def main(argv=None):
         y = np.concatenate([np.ones((len(pw), 1)), np.zeros((len(neg), 1))]).astype(np.float32)
         return X, y, len(pw)
 
-    torch, nn, OwwClassifier, BinaryFocalLoss, SigmoidExportWrapper = torch_parts()
+    torch, nn, OwwClassifier, ConvAttentionClassifier, BinaryFocalLoss, SigmoidExportWrapper = torch_parts()
     from torch.utils.data import DataLoader, TensorDataset
     torch.manual_seed(args.seed)
     Xtr, ytr, _ = assemble("train", args.owner_repeat)
     Xva, yva, nva = assemble("val")
     Xte, yte, nte = assemble("test")
-    model = OwwClassifier()
+    model = ConvAttentionClassifier() if args.arch == "conv_attention" else OwwClassifier()
     crit = BinaryFocalLoss(gamma=2.0, pos_weight=2.2)
 
     def evaluate(X, y, n_pos):

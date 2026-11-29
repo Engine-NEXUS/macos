@@ -317,7 +317,7 @@ pub fn do_action_cancelled(
     arg: Option<u32>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Outcome {
-    router::run_cancelled(&WinEnv, &SEED, action, arg, cancel)
+    router::run_cancelled(&WinEnv, active_seed(), action, arg, cancel)
 }
 
 pub fn do_action(action: Action, arg: Option<u32>) -> Outcome {

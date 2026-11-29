@@ -656,6 +656,7 @@ pub(crate) fn foreground_process_name() -> Option<String> {
     get_process_name(get_foreground_process_id()?)
 }
 
+
 /// Full path of the foreground process executable (to open a URL in the SAME browser the user is
 /// looking at instead of whatever the system default is).
 #[cfg(target_os = "windows")]

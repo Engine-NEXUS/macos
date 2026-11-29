@@ -101,10 +101,12 @@ describe("enrollment microphone ownership", () => {
     )).rejects.toThrow("resume failed");
   });
 
-  it("prompts all three phrases in both enrollment and held-out calibration", () => {
+  it("prompts varied trigger+command phrases covering all three wakes in both halves", () => {
     expect(ENROLLMENT_PHRASES).toHaveLength(10);
+    expect(new Set(ENROLLMENT_PHRASES).size).toBe(10);
     for (const half of [ENROLLMENT_PHRASES.slice(0, 5), ENROLLMENT_PHRASES.slice(5)]) {
-      expect(new Set(half)).toEqual(new Set(["Nexus", "Hey Nexus", "OK Nexus"]));
+      const prefixes = new Set(half.map((p) => p.split(",")[0]));
+      expect(prefixes).toEqual(new Set(["Nexus", "Hey Nexus", "OK Nexus"]));
     }
   });
 });

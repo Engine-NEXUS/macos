@@ -41,10 +41,12 @@ impl WindowConfig {
 
     pub fn setup() -> Self {
         Self {
+            // Opened through `commands::open_setup_window`, which then covers the primary monitor: the
+            // onboarding is a spotlight tour drawn over the whole desktop (transparent, no shadow).
             label: "setup", title: "NEXUS Setup", url: "setup.html",
             width: 520., height: 680., min_width: None, min_height: None,
             resizable: false, decorations: false, transparent: true,
-            always_on_top: false, skip_taskbar: false, shadow: true,
+            always_on_top: false, skip_taskbar: false, shadow: false,
             focus: true, center: true, hidden_title: true,
         }
     }

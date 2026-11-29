@@ -60,6 +60,7 @@ fn main() -> anyhow::Result<()> {
     let mut limit_per_speaker = 60usize;
     let mut json: Option<PathBuf> = None;
     let mut speech_commands: Option<PathBuf> = None;
+    let mut speaker_model: Option<PathBuf> = None;
     let mut max_people = 2000usize;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -68,6 +69,7 @@ fn main() -> anyhow::Result<()> {
             "--limit-per-speaker" => limit_per_speaker = it.next().and_then(|v| v.parse().ok()).expect("--limit-per-speaker N"),
             "--json" => json = it.next().map(PathBuf::from),
             "--speech-commands" => speech_commands = it.next().map(PathBuf::from),
+            "--speaker-model" => speaker_model = it.next().map(PathBuf::from),
             "--max-people" => max_people = it.next().and_then(|v| v.parse().ok()).expect("--max-people N"),
             other => anyhow::bail!("unknown option {other}"),
         }
@@ -78,11 +80,16 @@ fn main() -> anyhow::Result<()> {
         clips.extend(load_speech_commands(dir, max_people)?);
     }
     let (owner, other): (Vec<Clip>, Vec<Clip>) = clips.into_iter().partition(|c| c.speaker == "owner");
-    eprintln!("owner clips {}, other-voice clips {}", owner.len(), other.len());
+    eprintln!(
+        "owner clips {}, other-voice clips {}, model={}",
+        owner.len(),
+        other.len(),
+        speaker_model.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "default".into())
+    );
 
     let mut failures = 0usize;
-    let owner_emb = embed(&owner, &mut failures)?;
-    let other_emb = embed(&other, &mut failures)?;
+    let owner_emb = embed(&owner, speaker_model.as_deref(), &mut failures)?;
+    let other_emb = embed(&other, speaker_model.as_deref(), &mut failures)?;
 
     let mut sessions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, c) in owner.iter().enumerate() {
@@ -252,7 +259,7 @@ fn load_speech_commands(dir: &Path, max_people: usize) -> anyhow::Result<Vec<Cli
     Ok(out)
 }
 
-fn embed(clips: &[Clip], failures: &mut usize) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+fn embed(clips: &[Clip], speaker_model: Option<&Path>, failures: &mut usize) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
     let audio: Vec<Vec<f32>> = clips
         .iter()
         .map(|c| match wake_eval::read_wav(&c.path) {
@@ -260,7 +267,10 @@ fn embed(clips: &[Clip], failures: &mut usize) -> anyhow::Result<Vec<Option<Vec<
             Err(_) => Vec::new(),
         })
         .collect();
-    let emb = wake_eval::speaker_embeddings(&audio)?;
+    let emb = match speaker_model {
+        Some(model_path) => wake_eval::speaker_embeddings_with_model(model_path, &audio)?,
+        None => wake_eval::speaker_embeddings(&audio)?,
+    };
     *failures += emb.iter().filter(|e| e.is_none()).count();
     Ok(emb)
 }

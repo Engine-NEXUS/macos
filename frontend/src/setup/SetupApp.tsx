@@ -1,997 +1,876 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
-import {
-  setSidecarBaseUrl,
-  connectOAuth,
-  getOAuthStatus,
-  type OAuthStatus,
-} from "./oauth";
-import { VoiceEnrollment } from "./VoiceEnrollment";
+import { setSidecarBaseUrl, connectOAuth, getOAuthStatus, type OAuthStatus } from "./oauth";
 import { identityBanner, type IdentityBanner } from "./identityBanner";
 import { applySetupKeys } from "./setupKeys";
-import { CURATED_VOICES, previewVoice, stopTts, type VoiceOption, ICONIC_PERSONAS } from "../audio/ttsPlayer";
+import { CURATED_VOICES, previewVoice, stopTts, speak, type VoiceOption, ICONIC_PERSONAS } from "../audio/ttsPlayer";
 import { initThemeSync } from "../sidebar/theme";
+import { DottedOrb } from "../avatar/dotted/DottedOrb";
+import type { OrbDesign } from "../avatar/dotted/resolveOrb";
+import { useReducedMotion } from "../avatar/dotted/theme";
+import { ENROLLMENT_PHRASES } from "./enrollmentSession";
+import { NUM_CLIPS, useVoiceEnrollment } from "./useVoiceEnrollment";
+import { FEATURE_CHAPTERS, type FeatureChapter } from "./onboardingFeatures";
+import { dockPosition, setupRegion, spotFromRect, fallbackSpot, timeGreeting, type Spot } from "./onboardingLayout";
+import "./onboarding.css";
 
-type Step = 0 | 1 | 2 | 3;
-const STEP_LABELS = ["Persona & Voice", "Permissions", "Keys & Preferences", "Accounts"];
+/**
+ * First-run onboarding: a spotlight tour on the user's real desktop. The setup window covers the monitor
+ * (transparent); a veil dims the desktop and a ring marks where the real orb lives. Setup steps run in a
+ * centred coach card; then the card's orb flies to the ring ("the handoff"), the veil opens a spotlight there,
+ * and the card docks beside it for the tour, which ticks off when the real orb wakes and answers.
+ */
 
-export function SetupApp() {
-  const [step, setStep] = useState<Step>(0);
+type SetupStep = "welcome" | "voice" | "mic" | "train" | "keys" | "accounts" | "privacy";
+type TourStep = "place" | "wake" | "control" | "features" | "done";
+const SETUP_STEPS: SetupStep[] = ["welcome", "voice", "mic", "train", "keys", "accounts", "privacy"];
+const TOUR_STEPS: TourStep[] = ["place", "wake", "control", "features", "done"];
+type Phase = "setup" | "handoff" | "tour";
+
+const SETUP_ORB: Record<SetupStep, OrbDesign> = {
+  welcome: "breathing", voice: "composing", mic: "listening", train: "listening",
+  keys: "connecting", accounts: "connecting", privacy: "circle",
+};
+const SETUP_CARD = { w: 460, h: 620 };
+const TOUR_CARD = { w: 392, h: 520 };
+const HANDOFF_MS = 820;
+const FLYER_PX = 120;
+const TRY_PHRASE = "open Calculator";
+const IS_MAC = /Mac/i.test(navigator.userAgent);
+// macOS registers the literal Control key (Cmd+Space is Spotlight): see hotkey.rs HOTKEYS_MACOS.
+const MOD = IS_MAC ? "Control" : "Ctrl";
+const ALT = IS_MAC ? "Option" : "Alt";
+
+type Provider = "google" | "github" | "swiggy";
+type MicStatus = "checking" | "granted" | "denied" | "no_device";
+
+function isLightTheme(): boolean {
+  return document.documentElement.dataset.theme === "light";
+}
+
+/** Starting point for the dev preview (dev-onboarding.html); the app itself always starts at the welcome. */
+export interface SetupDevStart {
+  phase?: Phase;
+  setupStep?: SetupStep;
+  tourStep?: TourStep;
+  reply?: string;
+  openChapter?: string;
+}
+
+export function SetupApp({ devStart }: { devStart?: SetupDevStart } = {}) {
+  const reducedMotion = useReducedMotion();
+  const [phase, setPhase] = useState<Phase>(devStart?.phase ?? "setup");
+  const [setupStep, setSetupStep] = useState<SetupStep>(devStart?.setupStep ?? "welcome");
+  const [tourStep, setTourStep] = useState<TourStep>(devStart?.tourStep ?? "place");
+  const [entered, setEntered] = useState(false);
+  const [viewport, setViewport] = useState({ w: window.innerWidth, h: window.innerHeight });
+  const [spot, setSpot] = useState<Spot>(() => fallbackSpot(window.innerWidth, window.innerHeight));
+  const cardOrbRef = useRef<HTMLDivElement | null>(null);
+  // The card is as tall as its content (measured), so its height can glide between steps instead of jumping.
+  const [innerH, setInnerH] = useState<number | null>(null);
+  const resizeRef = useRef<ResizeObserver | null>(null);
+  const measureRef = useCallback((el: HTMLDivElement | null) => {
+    resizeRef.current?.disconnect();
+    if (!el) return;
+    const ro = new ResizeObserver(() => setInnerH(el.offsetHeight));
+    ro.observe(el);
+    resizeRef.current = ro;
+    setInnerH(el.offsetHeight);
+  }, []);
+  const flyerRef = useRef<HTMLDivElement | null>(null);
+
+  // ── Settings & accounts state (unchanged behaviour from the 4-step wizard) ──
   const [serverUrl, setServerUrl] = useState("");
   const [userId, setUserId] = useState("");
   const [selectedVoice, setSelectedVoice] = useState<string>("en-GB-RyanNeural");
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
-
-  // Sync theme
-  useEffect(() => {
-    initThemeSync();
-  }, []);
-
-  // Settings
-  const [hotkey] = useState("Ctrl+Space");
-  const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
   const [autostart, setAutostart] = useState(true);
-  // Optional free cloud keys (BYOK). Both can stay empty — NEXUS still works.
+  const [agentAutoHook, setAgentAutoHook] = useState(true);
   const [groqKey, setGroqKey] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
   const [ttsVolume, setTtsVolume] = useState(75);
-
-  // Mic permission
-  const [micStatus, setMicStatus] = useState<"checking" | "granted" | "denied" | "no_device">("checking");
+  const [micStatus, setMicStatus] = useState<MicStatus>("checking");
   const [micTesting, setMicTesting] = useState(false);
-  const [micRetryCount, setMicRetryCount] = useState(0);
   const [micSkipped, setMicSkipped] = useState(false);
   const micPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  // Accounts
   const [oauthStatus, setOauthStatus] = useState<Record<string, OAuthStatus>>({});
-  const [connecting, setConnecting] = useState<string | null>(null);
-  // Feature 88: canonical laptop identity (claim handshake on Accounts step).
+  const [connecting, setConnecting] = useState<Provider | null>(null);
+  const [connectingPhase, setConnectingPhase] = useState<"opening" | "waiting" | "done">("opening");
   const [identity, setIdentity] = useState<{ state: string; reason?: string | null } | null>(null);
   const [claiming, setClaiming] = useState(false);
-  // connectingPhase: "opening" → browser is opening
-  //                  "waiting" → browser is open, waiting for user to authorize
-  //                  "done"    → connected successfully
-  const [connectingPhase, setConnectingPhase] = useState<"opening" | "waiting" | "done">("opening");
-  // Learned identity (50% bootstrap): real profile fetched post-connect
-  // (token → provider API, never stored) + seeded into user.json gaps.
-  // Replaces the old hardcoded "nexus-assistant@google.com" subtitle.
   const [learnedIdentity, setLearnedIdentity] = useState<Record<string, { name?: string; email?: string; picture?: string }>>({});
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
 
-  // Load current settings and server config
+  // ── Tour verification: the real orb's wake and answer ──
+  const [heard, setHeard] = useState(!!devStart?.reply);
+  const [reply, setReply] = useState<string | null>(devStart?.reply ?? null);
+  const [tryError, setTryError] = useState<string | null>(null);
+  const [openChapter, setOpenChapter] = useState<string | null>(devStart?.openChapter ?? null);
+
+  useEffect(() => { initThemeSync(); }, []);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setEntered(true));
+    return () => cancelAnimationFrame(id);
+  }, []);
+  useEffect(() => {
+    const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Where the real orb lives (physical px from Rust → CSS px), kept current while the tour runs.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    invoke<{ x: number; y: number; w: number; h: number } | null>("get_pending_orb_rect")
+      .then((r) => { if (r) setSpot(spotFromRect(r)); })
+      .catch(() => {});
+    listen<{ x: number; y: number; w: number; h: number }>("stage:orb_rect", (ev) => setSpot(spotFromRect(ev.payload)))
+      .then((fn) => { unlisten = fn; })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, []);
+
   useEffect(() => {
     invoke<{ serverUrl: string; userId: string; deviceId: string }>("get_server_config")
-      .then((cfg) => {
-        setServerUrl(cfg.serverUrl);
-        setUserId(cfg.userId);
-      })
+      .then((cfg) => { setServerUrl(cfg.serverUrl); setUserId(cfg.userId); })
       .catch(() => {});
-
     invoke<any>("get_settings")
       .then((s) => {
-        if (s) {
-          // Only a cloud (Edge) voice id is valid here. A fresh profile's ttsVoice used to be the
-          // Kokoro id "af_sky", which Edge rejects, so every reply fell back to the local voice.
-          const savedVoice = s.edgeTtsVoice || s.ttsVoice;
-          if (savedVoice && /Neural$/.test(savedVoice)) setSelectedVoice(savedVoice);
-          if (typeof s.wakeWordEnabled === "boolean") setWakeWordEnabled(s.wakeWordEnabled);
-          if (typeof s.autostart === "boolean") setAutostart(s.autostart);
-          if (typeof s.ttsVolume === "number") setTtsVolume(s.ttsVolume);
-        }
+        if (!s) return;
+        // Only a cloud (Edge) voice id is valid here; Kokoro ids such as "af_sky" are rejected by Edge.
+        const savedVoice = s.edgeTtsVoice || s.ttsVoice;
+        if (savedVoice && /Neural$/.test(savedVoice)) setSelectedVoice(savedVoice);
+        if (typeof s.autostart === "boolean") setAutostart(s.autostart);
+        if (typeof s.ttsVolume === "number") setTtsVolume(s.ttsVolume);
+        if (typeof s.agentAutoHook === "boolean") setAgentAutoHook(s.agentAutoHook);
       })
       .catch(() => {});
   }, []);
 
-  // Escape key discards/closes the setup window
+  // ── Persistence ──
+  const saveAllSettings = useCallback(async () => {
+    try {
+      const current = (await invoke<any>("get_settings").catch(() => ({}))) || {};
+      const updated = applySetupKeys(
+        { ...current, ttsVoice: selectedVoice, edgeTtsVoice: selectedVoice, autostart, ttsVolume, agentAutoHook },
+        { groq: groqKey, gemini: geminiKey },
+      );
+      await invoke("save_settings", { settings: updated });
+      const persona = ICONIC_PERSONAS.find((p) => p.cloudId === selectedVoice);
+      if (persona) invoke("set_voice_preference", { voiceKey: persona.key }).catch(() => {});
+    } catch (e) {
+      console.warn("Failed to persist settings:", e);
+    }
+  }, [selectedVoice, autostart, ttsVolume, agentAutoHook, groqKey, geminiKey]);
+
+  const closeWithoutFinishing = useCallback(() => {
+    stopTts();
+    invoke("close_setup_window", { firstRun: false }).catch(() => {});
+  }, []);
+
+  const handleFinish = useCallback(async () => {
+    try {
+      await saveAllSettings();
+      try { await invoke("set_autostart", { enabled: autostart }); } catch (e) { console.warn("set_autostart failed:", e); }
+      await invoke("close_setup_window", { firstRun: true });
+    } catch (err) {
+      setError(`Failed to finish: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [saveAllSettings, autostart]);
+
+  // Esc: during setup it closes without the first-run greeting (as before); during the tour it finishes.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        invoke("close_setup_window", { firstRun: false }).catch(() => {});
-      }
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (phase === "tour") void handleFinish();
+      else closeWithoutFinishing();
     };
     window.addEventListener("keydown", handler, { capture: true });
     return () => window.removeEventListener("keydown", handler, { capture: true });
-  }, []);
+  }, [phase, handleFinish, closeWithoutFinishing]);
 
-  // Auto-check mic permission when entering the Permissions step
-  useEffect(() => {
-    if (step === 1) {
-      runMicCheck();
-    }
-  }, [step]);
-
-  const handlePreview = async (voice: VoiceOption, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (playingVoice === voice.id) {
-      stopTts();
-      setPlayingVoice(null);
-      return;
-    }
-    setPlayingVoice(voice.id);
-    await previewVoice(voice, undefined, () => {
-      setPlayingVoice(null);
-    });
-  };
-
-  const checkServer = useCallback(async () => {
-    if (!serverUrl || !userId) return;
-    setSidecarBaseUrl(serverUrl);
-    try {
-      const status = await getOAuthStatus(userId);
-      setOauthStatus(status);
-      setError(null);
-    } catch {
-      // Server unreachable
-    }
-  }, [serverUrl, userId]);
-
-  useEffect(() => {
-    if (step === 3) checkServer();
-  }, [step, checkServer]);
-
-  // Feature 88: claim the canonical profile when the Accounts step opens.
-  useEffect(() => {
-    if (step !== 3) return;
-    let cancelled = false;
-    setClaiming(true);
-    invoke<{ state: string; reason?: string | null }>("claim_profile")
-      .then((st) => { if (!cancelled) setIdentity(st); })
-      .catch((err) => {
-        console.warn("[NEXUS] setup: claim failed:", err);
-        if (!cancelled) setIdentity({ state: "provisional", reason: "offline" });
-      })
-      .finally(() => { if (!cancelled) setClaiming(false); });
-    return () => { cancelled = true; };
-  }, [step]);
-
-  // Post-connect identity learn (50% bootstrap): Worker token (never
-  // stored — passed straight to the provider API) → real profile →
-  // display + seed into user.json gaps via memory_seed_setup_identity.
-  // Worker-held tokens stay server-side; NOTHING here touches the local
-  // engine vault (documented no-bridge decision).
-  const fetchSetupIdentity = async (
-    provider: "google" | "github" | "swiggy",
-    base: string,
-    uid: string,
-  ): Promise<{ name?: string; email?: string; picture?: string } | null> => {
-    try {
-      const tokenResp = await fetch(
-        `${base}/oauth/${provider}-token?user_id=${encodeURIComponent(uid)}`,
-      );
-      if (!tokenResp.ok) return null;
-      const { token } = (await tokenResp.json()) as { token?: string };
-      if (!token) return null;
-      if (provider === "google") {
-        const u = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!u.ok) return null;
-        const j = (await u.json()) as { name?: string; email?: string; picture?: string };
-        const id = { name: j.name, email: j.email, picture: j.picture };
-        await invoke("memory_seed_setup_identity", { name: id.name ?? null, email: id.email ?? null, picture: id.picture ?? null }).catch(() => {});
-        return id;
-      }
-      if (provider === "github") {
-        const u = await fetch("https://api.github.com/user", {
-          headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
-        });
-        if (!u.ok) return null;
-        const j = (await u.json()) as { login?: string; name?: string; email?: string; avatar_url?: string };
-        const id = { name: j.name ?? j.login, email: j.email, picture: j.avatar_url };
-        await invoke("memory_seed_setup_identity", { name: id.name ?? null, email: id.email ?? null, picture: id.picture ?? null }).catch(() => {});
-        return id;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  };
-
-  const handleConnect = async (provider: "google" | "github" | "swiggy") => {
-    // Fallback: if serverUrl hasn't loaded yet, try loading it now
-    let url = serverUrl;
-    if (!url) {
-      try {
-        const cfg = await invoke<{ serverUrl: string; userId: string; deviceId: string }>("get_server_config");
-        url = cfg.serverUrl;
-        setServerUrl(cfg.serverUrl);
-        setUserId(cfg.userId);
-        console.log(`[Setup] loaded server config: url=${cfg.serverUrl}, userId=${cfg.userId}`);
-      } catch (e) {
-        console.error("[Setup] failed to load server config:", e);
-        setError("Server not configured");
-        return;
-      }
-    }
-    if (!url) {
-      setError("Server not configured");
-      return;
-    }
-    if (!userId) {
-      console.warn("[Setup] userId is empty — OAuth state will have empty user_id");
-    }
-    setConnecting(provider);
-    setConnectingPhase("opening");
-    setError(null);
-    try {
-      setSidecarBaseUrl(url);
-      console.log(`[Setup] connecting ${provider} via ${url}, userId=${userId}`);
-      // connectOAuth opens the browser and waits for the redirect/polling.
-      // The callback fires when the browser is opened, so we can update
-      // the UI from "Opening GitHub..." to "Waiting for authorization..."
-      await connectOAuth(provider, userId, () => {
-        setConnectingPhase("waiting");
-      });
-      setConnectingPhase("done");
-      await checkServer();
-      console.log(`[Setup] ${provider} connected successfully`);
-      // Learn who the user is from the fresh connection (never blocks).
-      void fetchSetupIdentity(provider, url, userId).then((id) => {
-        if (id) setLearnedIdentity((prev) => ({ ...prev, [provider]: id }));
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[Setup] ${provider} connection failed:`, msg, err);
-      setError(`${provider} connection failed: ${msg}`);
-    } finally {
-      setConnecting(null);
-    }
-  };
-
-  // ─── Mic permission check with auto-retry ──────────────────────
-  //
-  // Two-stage check:
-  //   1. Rust-side: check_mic_permission() probes cpal for the default input
-  //      device. Detects if Windows mic privacy is globally off.
-  //   2. Frontend-side: getUserMedia() to trigger the WebView2/browser mic
-  //      permission prompt and verify the user actually grants it.
-  //
-  // If permission is denied, we start a background poll that re-checks every
-  // 3 seconds. This way, when the user fixes Windows Settings → Privacy →
-  // Microphone, the setup auto-detects the change without requiring them
-  // to manually click "Check Again".
-
+  // ── Microphone permission (Rust probe, then getUserMedia; auto-retry while denied) ──
   const stopMicPoll = useCallback(() => {
-    if (micPollRef.current) {
-      clearInterval(micPollRef.current);
-      micPollRef.current = null;
-    }
+    if (micPollRef.current) { clearInterval(micPollRef.current); micPollRef.current = null; }
   }, []);
-
-  // Use a ref to hold runMicCheck so startMicPoll can call it without
-  // creating a circular dependency.
   const runMicCheckRef = useRef<(isAutoRetry?: boolean) => Promise<void>>(async () => {});
-
   const startMicPoll = useCallback(() => {
-    if (micPollRef.current) return; // already polling
-    setMicRetryCount(0);
-    micPollRef.current = setInterval(async () => {
-      setMicRetryCount((c) => c + 1);
-      console.log("[NEXUS] setup: auto-retrying mic permission check...");
-      await runMicCheckRef.current(true);
-    }, 3000);
+    if (micPollRef.current) return;
+    micPollRef.current = setInterval(() => { void runMicCheckRef.current(true); }, 3000);
   }, []);
-
   const runMicCheck = async (isAutoRetry = false) => {
-    if (!isAutoRetry) {
-      setMicStatus("checking");
-    }
+    if (!isAutoRetry) setMicStatus("checking");
     setMicSkipped(false);
-
-    // Stage 1: Rust probe (checks OS-level mic privacy)
     try {
       const result = await invoke<string>("check_mic_permission");
-      if (result === "no_device") {
-        setMicStatus("no_device");
-        stopMicPoll();
-        return;
-      }
-      if (result === "denied") {
-        setMicStatus("denied");
-        // Start auto-retry polling — user likely needs to fix Windows Settings
-        startMicPoll();
-        return;
-      }
+      if (result === "no_device") { setMicStatus("no_device"); stopMicPoll(); return; }
+      if (result === "denied") { setMicStatus("denied"); startMicPoll(); return; }
     } catch (e) {
       console.warn("check_mic_permission failed:", e);
-      // Continue to getUserMedia check anyway
     }
-
-    // Stage 2: Frontend getUserMedia (triggers WebView2 permission prompt)
     if (!isAutoRetry) setMicTesting(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-      });
-      // Success — stop the tracks immediately, we just wanted permission
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
       stream.getTracks().forEach((t) => t.stop());
       setMicStatus("granted");
-      setMicRetryCount(0);
       stopMicPoll();
-      console.log("[NEXUS] setup: mic permission granted");
     } catch (err) {
-      console.error("[NEXUS] setup: mic permission denied:", err);
       const name = (err as Error)?.name;
-      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-        setMicStatus("denied");
-      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-        setMicStatus("no_device");
-        stopMicPoll();
-        return;
-      } else {
-        setMicStatus("denied");
-      }
-      // Start auto-retry polling if not already running
+      if (name === "NotFoundError" || name === "DevicesNotFoundError") { setMicStatus("no_device"); stopMicPoll(); return; }
+      setMicStatus("denied");
       startMicPoll();
     } finally {
       setMicTesting(false);
     }
   };
-
-  // Keep the ref in sync with the latest runMicCheck closure
+  useEffect(() => { runMicCheckRef.current = runMicCheck; });
   useEffect(() => {
-    runMicCheckRef.current = runMicCheck;
-  });
+    if (phase === "setup" && setupStep === "mic") void runMicCheck();
+    else stopMicPoll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, setupStep]);
+  useEffect(() => () => stopMicPoll(), [stopMicPoll]);
 
-  // Stop polling when leaving the Permissions step or on unmount
+  // ── Accounts (Worker OAuth; identity learn never blocks) ──
+  const checkServer = useCallback(async () => {
+    if (!serverUrl || !userId) return;
+    setSidecarBaseUrl(serverUrl);
+    try { setOauthStatus(await getOAuthStatus(userId)); setError(null); } catch { /* server unreachable */ }
+  }, [serverUrl, userId]);
   useEffect(() => {
-    if (step !== 1) {
-      stopMicPoll();
-    }
-    return () => {
-      if (step === 1) stopMicPoll();
-    };
-  }, [step, stopMicPoll]);
-
-  // Cleanup on unmount
+    if (phase === "setup" && setupStep === "accounts") void checkServer();
+  }, [phase, setupStep, checkServer]);
   useEffect(() => {
-    return () => stopMicPoll();
-  }, [stopMicPoll]);
+    if (!(phase === "setup" && setupStep === "accounts")) return;
+    let cancelled = false;
+    setClaiming(true);
+    invoke<{ state: string; reason?: string | null }>("claim_profile")
+      .then((st) => { if (!cancelled) setIdentity(st); })
+      .catch(() => { if (!cancelled) setIdentity({ state: "provisional", reason: "offline" }); })
+      .finally(() => { if (!cancelled) setClaiming(false); });
+    return () => { cancelled = true; };
+  }, [phase, setupStep]);
 
-  const handleOpenMicSettings = async () => {
+  const fetchSetupIdentity = async (provider: Provider, base: string, uid: string) => {
     try {
-      await invoke("open_mic_settings");
-    } catch (e) {
-      console.error("open_mic_settings failed:", e);
-    }
-  };
-
-  const saveAllSettings = async () => {
-    try {
-      const current = (await invoke<any>("get_settings").catch(() => ({}))) || {};
-        const updated = applySetupKeys(
-          {
-            ...current,
-            ttsVoice: selectedVoice,
-            edgeTtsVoice: selectedVoice,
-            hotkey,
-            wakeWordEnabled,
-            autostart,
-            ttsVolume,
-          },
-          { groq: groqKey, gemini: geminiKey },
-        );
-      await invoke("save_settings", { settings: updated });
-      const persona = ICONIC_PERSONAS.find((p) => p.cloudId === selectedVoice);
-      if (persona) {
-        invoke("set_voice_preference", { voiceKey: persona.key }).catch(() => {});
+      const tokenResp = await fetch(`${base}/oauth/${provider}-token?user_id=${encodeURIComponent(uid)}`);
+      if (!tokenResp.ok) return null;
+      const { token } = (await tokenResp.json()) as { token?: string };
+      if (!token) return null;
+      let id: { name?: string; email?: string; picture?: string } | null = null;
+      if (provider === "google") {
+        const u = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: `Bearer ${token}` } });
+        if (!u.ok) return null;
+        const j = (await u.json()) as { name?: string; email?: string; picture?: string };
+        id = { name: j.name, email: j.email, picture: j.picture };
+      } else if (provider === "github") {
+        const u = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" } });
+        if (!u.ok) return null;
+        const j = (await u.json()) as { login?: string; name?: string; email?: string; avatar_url?: string };
+        id = { name: j.name ?? j.login, email: j.email, picture: j.avatar_url };
       }
-    } catch (e) {
-      console.warn("Failed to persist settings:", e);
+      if (id) await invoke("memory_seed_setup_identity", { name: id.name ?? null, email: id.email ?? null, picture: id.picture ?? null }).catch(() => {});
+      return id;
+    } catch {
+      return null;
     }
   };
 
-  const handleFinish = async () => {
-    try {
-      await saveAllSettings();
-      // Sync autostart with the OS before closing setup
+  const handleConnect = async (provider: Provider) => {
+    let url = serverUrl;
+    let uid = userId;
+    if (!url) {
       try {
-        await invoke("set_autostart", { enabled: autostart });
-      } catch (e) {
-        console.warn("set_autostart failed:", e);
+        const cfg = await invoke<{ serverUrl: string; userId: string; deviceId: string }>("get_server_config");
+        url = cfg.serverUrl; uid = cfg.userId;
+        setServerUrl(cfg.serverUrl); setUserId(cfg.userId);
+      } catch {
+        setError("The NEXUS service is not configured.");
+        return;
       }
-      await invoke("close_setup_window", { firstRun: true });
-      setSaved(true);
+    }
+    if (!url) { setError("The NEXUS service is not configured."); return; }
+    setConnecting(provider);
+    setConnectingPhase("opening");
+    setError(null);
+    try {
+      setSidecarBaseUrl(url);
+      await connectOAuth(provider, uid, () => setConnectingPhase("waiting"));
+      setConnectingPhase("done");
+      await checkServer();
+      void fetchSetupIdentity(provider, url, uid).then((id) => {
+        if (id) setLearnedIdentity((prev) => ({ ...prev, [provider]: id }));
+      });
     } catch (err) {
-      setError(`Failed to finish: ${err instanceof Error ? err.message : String(err)}`);
+      setError(`${provider === "google" ? "Google" : "GitHub"} did not connect: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setConnecting(null);
     }
   };
 
-  // Prevent advancing past Permissions step if mic is not granted.
-  // User can skip with a warning, but only via the explicit "Skip" button.
-  const canAdvanceFromPermissions = micStatus === "granted" || micSkipped;
+  // ── Voice preview ──
+  const handlePreview = async (voice: VoiceOption, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (playingVoice === voice.id) { stopTts(); setPlayingVoice(null); return; }
+    setPlayingVoice(voice.id);
+    await previewVoice(voice, undefined, () => setPlayingVoice(null));
+  };
+
+  // ── Voice training ──
+  const enrollment = useVoiceEnrollment();
+
+  // ── Navigation ──
+  const setupIndex = SETUP_STEPS.indexOf(setupStep);
+  const tourIndex = TOUR_STEPS.indexOf(tourStep);
+
+  const goSetup = async (next: SetupStep) => {
+    setError(null);
+    await saveAllSettings();
+    setSetupStep(next);
+  };
+
+  /** The handoff: the card's orb flies to the real orb's ring while the veil opens a spotlight there. */
+  const startHandoff = useCallback(async () => {
+    if (enrollment.enrolling) enrollment.cancel();
+    stopTts();
+    await saveAllSettings();
+    const from = cardOrbRef.current?.getBoundingClientRect();
+    setPhase("handoff");
+    const flyer = flyerRef.current;
+    if (from && flyer && !reducedMotion) {
+      // The flyer is a fixed FLYER_PX box centred on the card orb; scale carries it from the card orb's size
+      // to the spotlight's.
+      const cx = from.left + from.width / 2;
+      const cy = from.top + from.height / 2;
+      flyer.style.left = `${cx - FLYER_PX / 2}px`;
+      flyer.style.top = `${cy - FLYER_PX / 2}px`;
+      const dx = spot.x - cx;
+      const dy = spot.y - cy;
+      const s0 = from.width / FLYER_PX;
+      const s1 = (spot.r * 2) / FLYER_PX;
+      flyer.animate(
+        [
+          { transform: `translate(0, 0) scale(${s0})`, opacity: 1 },
+          { transform: `translate(${dx}px, ${dy}px) scale(${s1})`, opacity: 1, offset: 0.82 },
+          { transform: `translate(${dx}px, ${dy}px) scale(${s1})`, opacity: 0 },
+        ],
+        { duration: HANDOFF_MS + 200, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
+      );
+    }
+    window.setTimeout(() => {
+      setPhase("tour");
+      setTourStep("place");
+      speak("This is where I will appear, sir.").catch(() => {});
+    }, reducedMotion ? 0 : HANDOFF_MS);
+  }, [enrollment, saveAllSettings, spot, reducedMotion]);
+
+  // Tour: tick when the real orb hears its name, and again when it answers.
+  useEffect(() => {
+    if (phase !== "tour" || tourStep !== "wake") return;
+    const unlisteners: Array<() => void> = [];
+    listen("orb:wake", () => setHeard(true)).then((fn) => unlisteners.push(fn)).catch(() => {});
+    listen<{ type?: string; text?: string; message?: string }>("orchestrator:event", (ev) => {
+      const p = ev.payload || {};
+      if (p.type === "result" && p.text) {
+        setHeard(true);
+        setReply(p.text);
+        setTryError(null);
+        // The app the user opened may now cover the tour; bring the coach back after a beat.
+        window.setTimeout(() => {
+          import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setFocus()).catch(() => {});
+        }, 1600);
+      } else if (p.type === "error") {
+        setTryError(p.message || "That did not go through.");
+      }
+    }).then((fn) => unlisteners.push(fn)).catch(() => {});
+    return () => unlisteners.forEach((fn) => fn());
+  }, [phase, tourStep]);
+
+  // ── Layout ──
+  const inTour = phase === "tour";
+  const card = inTour ? TOUR_CARD : SETUP_CARD;
+  const cardW = Math.min(card.w, viewport.w - 32);
+  const region = setupRegion(spot, viewport.w, viewport.h, cardW);
+  const cardH = Math.min(innerH ?? card.h, inTour ? viewport.h - 32 : region.height);
+  const pos = inTour
+    ? dockPosition(spot, viewport.w, viewport.h, cardW, cardH)
+    : { left: region.left, top: region.top };
+  const waiting = inTour && tourStep === "wake" && !reply;
+  const openFeature = FEATURE_CHAPTERS.find((c) => c.id === openChapter) ?? null;
+  const tourOrb: OrbDesign = openFeature ? openFeature.design : "circle";
+  const veilStyle = {
+    "--spot-x": `${spot.x}px`,
+    "--spot-y": `${spot.y}px`,
+    "--spot-r": phase === "setup" ? "0px" : `${spot.r + 10}px`,
+    "--spot-soft": phase === "setup" ? "0px" : "10px",
+    "--veil-a": entered ? (phase === "setup" ? "0.86" : "0.7") : "0",
+  } as React.CSSProperties;
+  const dark = !isLightTheme();
+  const compact = viewport.h < 800;
+  const heavyStep = setupStep === "voice" || setupStep === "keys" || setupStep === "privacy";
 
   return (
-    <div className="setup-root">
-      {/* Window Drag Titlebar */}
-      <div data-tauri-drag-region className="setup-window-titlebar">
-        <span style={{ fontSize: "11px", fontWeight: 600, opacity: 0.65, letterSpacing: "0.5px" }}>NEXUS SETUP</span>
-        <button
-          type="button"
-          onClick={() => invoke("close_setup_window", { firstRun: false }).catch(() => {})}
-          style={{
-            background: "none",
-            border: "none",
-            color: "var(--nx-text-secondary)",
-            cursor: "pointer",
-            padding: "4px 8px",
-            fontSize: "14px",
-            lineHeight: 1,
-            borderRadius: "6px",
-          }}
-          title="Close (Esc)"
-        >
-          ✕
-        </button>
+    <div className={`ob-root ${reducedMotion ? "ob-root--still" : ""} ${compact ? "ob-root--compact" : ""}`}>
+      <div className="ob-veil" style={veilStyle} aria-hidden="true" />
+      <div
+        className={`ob-ring ${phase === "setup" ? "ob-ring--faint" : ""} ${waiting ? "ob-ring--wait" : ""} ${reply ? "ob-ring--done" : ""}`}
+        style={{ left: spot.x - spot.r, top: spot.y - spot.r, width: spot.r * 2, height: spot.r * 2 }}
+        aria-hidden="true"
+      />
+      <div ref={flyerRef} className={`ob-flyer ${phase === "handoff" ? "ob-flyer--on" : ""}`} aria-hidden="true">
+        {phase === "handoff" && <DottedOrb design="circle" size={FLYER_PX} dark={dark} reducedMotion={reducedMotion} />}
       </div>
 
-      {error && <div className="setup-error">{error}</div>}
+      {(
+        <section
+          key={inTour ? "tour" : "setup"}
+          className={`ob-card ${inTour ? "ob-card--tour" : ""} ${phase === "handoff" ? "ob-card--leaving" : ""}`}
+          style={{ left: pos.left, top: pos.top, width: cardW, height: cardH }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={inTour ? "NEXUS tour" : "NEXUS setup"}
+        >
+          <div className="ob-card-inner" ref={measureRef}>
+          <header className="ob-card-head" data-tauri-drag-region>
+            <Progress count={inTour ? TOUR_STEPS.length : SETUP_STEPS.length} index={inTour ? tourIndex : setupIndex} />
+            {inTour ? (
+              <button type="button" className="ob-quiet" onClick={() => void handleFinish()}>End tour</button>
+            ) : (
+              <button type="button" className="ob-quiet" onClick={() => void startHandoff()}>Skip setup</button>
+            )}
+          </header>
 
-      <div style={{ flex: 1 }}>
-        {/* ── Step 0: Voice & Persona ── */}
-          {step === 0 && (
-            <div>
-              <div style={{ textAlign: "center", marginBottom: "var(--nx-space-5)" }}>
-                <h1 style={{ fontSize: "var(--nx-text-xl)", fontWeight: "bold", color: "var(--nx-text-primary)" }}>
-                  Choose Your Assistant Persona
-                </h1>
-                <p style={{ color: "var(--nx-text-secondary)", fontSize: "var(--nx-text-sm)", marginTop: "4px" }}>
-                  Select the voice & tone for NEXUS. You can change this anytime.
-                </p>
+          {error && <div className="ob-alert" role="alert">{error}</div>}
+
+          <div className="ob-body" key={inTour ? tourStep : setupStep}>
+            {!inTour && (
+              <div className="ob-orb" ref={cardOrbRef}>
+                <DottedOrb
+                  design={SETUP_ORB[setupStep]}
+                  size={heavyStep ? (compact ? 44 : 72) : compact ? 96 : 120}
+                  dark={dark}
+                  reducedMotion={reducedMotion}
+                  voiceDriven={setupStep === "train" && enrollment.recording}
+                  getLevel={() => enrollment.levelRef.current}
+                />
               </div>
-
-              <div className="setup-voice-grid">
-                {CURATED_VOICES.map((voice) => {
-                  const isSelected = selectedVoice === voice.id;
-                  const isPlaying = playingVoice === voice.id;
-                  return (
-                    <div
-                      key={voice.id}
-                      className={`setup-voice-card ${isSelected ? "setup-voice-card--active" : ""}`}
-                      onClick={() => setSelectedVoice(voice.id)}
-                    >
-                      <div className="setup-voice-card-header">
-                        <span className="setup-voice-name">{voice.name}</span>
-                        <span className="setup-voice-accent">{voice.accent}</span>
-                      </div>
-                      <p className="setup-voice-desc">{voice.description}</p>
-                      <button
-                        type="button"
-                        className="setup-voice-play-btn"
-                        onClick={(e) => handlePreview(voice, e)}
-                      >
-                        {isPlaying ? "⏹ Stop" : "▶ Play Sample"}
-                      </button>
-                    </div>
-                  );
-                })}
+            )}
+            {inTour && tourStep === "features" && (
+              <div className="ob-legend">
+                <DottedOrb design={tourOrb} size={56} dark={dark} reducedMotion={reducedMotion} />
               </div>
+            )}
 
+            {!inTour && setupStep === "welcome" && (
+              <>
+                <h1 className="ob-title">{timeGreeting(new Date())}. I am NEXUS.</h1>
+                <p className="ob-lede">Allow me a few minutes to prepare things for you. Nothing here is permanent; you may change it all later.</p>
+                <p className="ob-meta">About four minutes. Works without any accounts.</p>
+              </>
+            )}
 
-            </div>
-          )}
-
-          {/* ── Step 1: Microphone Permission ── */}
-          {step === 1 && (
-            <>
-              <StepHeader step={step} />
-              <section className="setup-section">
-                <h2>Microphone Access</h2>
-                <p style={{ marginBottom: "var(--nx-space-4)", color: "var(--nx-text-secondary)", fontSize: "var(--nx-text-sm)" }}>
-                  NEXUS needs microphone access to hear your wake word and voice commands.
-                  Your audio never leaves this device — all speech recognition runs locally.
-                </p>
-
-                {/* Permission status card */}
-                <div style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: "var(--nx-space-4)",
-                  padding: "var(--nx-space-6)",
-                  border: "1px solid var(--nx-border)",
-                  borderRadius: "12px",
-                  background: "var(--nx-bg-secondary)",
-                }}>
-                  {/* Status icon */}
-                  <div style={{
-                    width: "64px",
-                    height: "64px",
-                    borderRadius: "50%",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: "28px",
-                    background: micStatus === "granted" ? "rgba(34,197,94,0.15)" :
-                               micStatus === "denied" ? "rgba(239,68,68,0.15)" :
-                               micStatus === "no_device" ? "rgba(234,179,8,0.15)" :
-                               "rgba(59,130,246,0.15)",
-                  }}>
-                    {micStatus === "granted" && "✓"}
-                    {micStatus === "denied" && "✕"}
-                    {micStatus === "no_device" && "!"}
-                    {(micStatus === "checking" || micTesting || (micStatus === "denied" && micRetryCount > 0)) && (
-                      <div style={{
-                        width: "28px",
-                        height: "28px",
-                        border: "3px solid color-mix(in srgb, var(--ui-accent-solid) 30%, transparent)",
-                        borderTopColor: "rgba(59,130,246,0.8)",
-                        borderRadius: "50%",
-                        animation: "spin 0.8s linear infinite",
-                      }} />
-                    )}
-                  </div>
-
-                  {/* Status text */}
-                  <div style={{ textAlign: "center" }}>
-                    {micStatus === "checking" && (
-                      <p style={{ fontSize: "var(--nx-text-sm)", color: "var(--nx-text-secondary)" }}>
-                        Checking microphone access...
-                      </p>
-                    )}
-                    {micTesting && (
-                      <p style={{ fontSize: "var(--nx-text-sm)", color: "var(--nx-text-secondary)" }}>
-                        Requesting permission — please click "Allow" if prompted...
-                      </p>
-                    )}
-                    {micStatus === "granted" && (
-                      <>
-                        <p style={{ fontSize: "var(--nx-text-sm)", fontWeight: 600, color: "var(--nx-text-primary)" }}>
-                          Microphone Ready
-                        </p>
-                        <p style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)", marginTop: "4px" }}>
-                          NEXUS can hear you. Audio stays on this device.
-                        </p>
-                      </>
-                    )}
-                    {micStatus === "denied" && (
-                      <>
-                        <p style={{ fontSize: "var(--nx-text-sm)", fontWeight: 600, color: "#ef4444" }}>
-                          Microphone Access Denied
-                        </p>
-                        <p style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)", marginTop: "4px", maxWidth: "340px" }}>
-                          NEXUS needs microphone access to function. Enable it in Windows Settings →
-                          Privacy → Microphone. NEXUS will auto-detect when you've enabled it.
-                        </p>
-                        {micRetryCount > 0 && (
-                          <p style={{ fontSize: "var(--nx-text-xs)", color: "rgba(59,130,246,0.8)", marginTop: "8px" }}>
-                            Auto-checking every 3s... (attempt {micRetryCount})
-                          </p>
-                        )}
-                      </>
-                    )}
-                    {micStatus === "no_device" && (
-                      <>
-                        <p style={{ fontSize: "var(--nx-text-sm)", fontWeight: 600, color: "#eab308" }}>
-                          No Microphone Found
-                        </p>
-                        <p style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)", marginTop: "4px" }}>
-                          No input devices detected. Connect a microphone and click "Try Again".
-                        </p>
-                      </>
-                    )}
-                  </div>
-
-                  {/* Action buttons */}
-                  <div style={{ display: "flex", gap: "var(--nx-space-3)", flexWrap: "wrap", justifyContent: "center" }}>
-                    {/* Manual retry button — always available when not granted */}
-                    {micStatus !== "granted" && micStatus !== "checking" && !micTesting && (
-                      <button
-                        className="setup-btn setup-btn--primary"
-                        onClick={() => runMicCheck(false)}
-                      >
-                        Try Again
-                      </button>
-                    )}
-                    {/* Open Windows mic settings — shown when denied */}
-                    {micStatus === "denied" && (
-                      <button
-                        className="setup-btn"
-                        onClick={handleOpenMicSettings}
-                      >
-                        Open Windows Settings
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Skip option — allows proceeding without mic, with warning */}
-                  {micStatus !== "granted" && micStatus !== "checking" && !micTesting && !micSkipped && (
-                    <button
-                      style={{
-                        background: "none",
-                        border: "none",
-                        color: "var(--nx-text-secondary)",
-                        fontSize: "var(--nx-text-xs)",
-                        cursor: "pointer",
-                        textDecoration: "underline",
-                        marginTop: "var(--nx-space-2)",
-                      }}
-                      onClick={() => {
-                        stopMicPoll();
-                        setMicSkipped(true);
-                      }}
-                    >
-                      Skip for now (NEXUS won't hear you until mic is enabled)
-                    </button>
-                  )}
-                  {micSkipped && micStatus !== "granted" && (
-                    <p style={{ fontSize: "var(--nx-text-xs)", color: "#eab308", marginTop: "var(--nx-space-2)" }}>
-                      ⚠ Skipped — NEXUS will start but voice commands won't work.
-                      You can enable the mic later in Settings.
-                    </p>
-                  )}
-                </div>
-
-                {/* Privacy note */}
-                <div style={{
-                  marginTop: "var(--nx-space-4)",
-                  padding: "12px 16px",
-                  borderRadius: "8px",
-                  background: "color-mix(in srgb, var(--ui-accent-solid) 8%, transparent)",
-                  border: "1px solid color-mix(in srgb, var(--ui-accent-solid) 20%, transparent)",
-                  fontSize: "var(--nx-text-xs)",
-                  color: "var(--nx-text-secondary)",
-                }}>
-                  <strong style={{ color: "var(--nx-text-primary)" }}>Privacy:</strong> All speech recognition
-                  runs locally via Moonshine ONNX. Audio is never sent to the cloud. Only the transcribed
-                  text is sent to the NEXUS Worker for intent processing.
-                </div>
-              </section>
-            </>
-          )}
-
-          {/* ── Step 2: Preferences ── */}
-          {step === 2 && (
-            <>
-              <StepHeader step={step} />
-              <section className="setup-section">
-                <h2>Interaction Controls</h2>
-                <p style={{ marginBottom: "var(--nx-space-4)", color: "var(--nx-text-secondary)", fontSize: "var(--nx-text-sm)" }}>
-                  Configure your primary wake triggers and startup settings.
-                </p>
-
-                <div style={{ marginBottom: "var(--nx-space-5)" }}>
-                  <h3 style={{ fontSize: "var(--nx-text-sm)", marginBottom: "var(--nx-space-2)" }}>Free AI Keys (Optional)</h3>
-                  <p style={{ marginBottom: "var(--nx-space-3)", color: "var(--nx-text-secondary)", fontSize: "var(--nx-text-xs)" }}>
-                    NEXUS is free to run: cloud features use <em>your own</em> free keys, stored only on this PC.
-                    Skip both and NEXUS still works — wake word, local speech recognition, voice replies and local commands.
-                  </p>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--nx-space-3)" }}>
-                    <div style={{ padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>Groq — fast chat + cloud speech</div>
-                      <input
-                        type="password"
-                        placeholder="gsk_…"
-                        value={groqKey}
-                        onChange={(e) => setGroqKey(e.target.value)}
-                        style={{ width: "100%", marginTop: "6px", padding: "8px", boxSizing: "border-box" }}
-                      />
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)", marginTop: "4px" }}>
-                        Entering a Groq key switches speech recognition to Groq&apos;s cloud (your audio leaves this PC).
-                        Leave it empty to stay fully local.{" "}
-                        <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer">Get a free key</a>
-                      </div>
-                    </div>
-                    <div style={{ padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>Gemini — screen analysis + ghost vision</div>
-                      <input
-                        type="password"
-                        placeholder="AIza…"
-                        value={geminiKey}
-                        onChange={(e) => setGeminiKey(e.target.value)}
-                        style={{ width: "100%", marginTop: "6px", padding: "8px", boxSizing: "border-box" }}
-                      />
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)", marginTop: "4px" }}>
-                        Lets NEXUS look at your screen. About 500 free vision calls a day.{" "}
-                        <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Get a free key</a>
-                      </div>
-                    </div>
+            {!inTour && setupStep === "voice" && (
+              <>
+                <h1 className="ob-title">Choose my voice.</h1>
+                <p className="ob-lede">I shall speak to you in this voice. Press play to hear it.</p>
+                <div className="ob-scroll">
+                  <div className="ob-voices" role="radiogroup" aria-label="Voice">
+                    {CURATED_VOICES.map((voice) => {
+                      const selected = selectedVoice === voice.id;
+                      return (
+                        <div
+                          key={voice.id}
+                          role="radio"
+                          aria-checked={selected}
+                          tabIndex={0}
+                          className={`ob-voice ${selected ? "ob-voice--on" : ""}`}
+                          onClick={() => setSelectedVoice(voice.id)}
+                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelectedVoice(voice.id); } }}
+                        >
+                          <span className="ob-voice-dot" aria-hidden="true" />
+                          <span className="ob-voice-text">
+                            <span className="ob-voice-name">{voice.name}<span className="ob-voice-accent">{voice.accent}</span></span>
+                            <span className="ob-voice-desc">{voice.description}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="ob-icon-btn"
+                            aria-label={playingVoice === voice.id ? `Stop ${voice.name}` : `Play ${voice.name}`}
+                            onClick={(e) => handlePreview(voice, e)}
+                          >
+                            {playingVoice === voice.id ? <IconStop /> : <IconPlay />}
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--nx-space-3)" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>Wake Word ("NEXUS")</div>
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)" }}>Local neural keyword spotter (openWakeWord)</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={wakeWordEnabled}
-                      onChange={(e) => setWakeWordEnabled(e.target.checked)}
-                      style={{ width: "18px", height: "18px", accentColor: "var(--nx-accent-blue)" }}
-                    />
-                  </div>
+                <label className="ob-range">
+                  <span>Speaking volume</span>
+                  <input type="range" min={0} max={100} step={5} value={ttsVolume} onChange={(e) => setTtsVolume(parseInt(e.target.value, 10))} />
+                  <span className="ob-range-val">{ttsVolume}%</span>
+                </label>
+              </>
+            )}
 
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>Global Hotkey</div>
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)" }}>Ctrl+Space — instantly wake/toggle assistant</div>
-                    </div>
-                    <div style={{ padding: "6px 10px", fontSize: "var(--nx-text-xs)", border: "1px solid var(--nx-border)", borderRadius: "6px", width: "140px", textAlign: "center", color: "var(--nx-text-secondary)", background: "var(--nx-surface-2)" }}>
-                      Ctrl+Space
-                    </div>
-                  </div>
-
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>Start at Login</div>
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)" }}>Launch in system background on boot</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={autostart}
-                      onChange={(e) => setAutostart(e.target.checked)}
-                      style={{ width: "18px", height: "18px", accentColor: "var(--nx-accent-blue)" }}
-                    />
-                  </div>
-
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px", border: "1px solid var(--nx-border)", borderRadius: "8px" }}>
-                    <div style={{ flex: 1 }}>
-                      <div style={{ fontWeight: 600, fontSize: "var(--nx-text-sm)" }}>NEXUS Volume</div>
-                      <div style={{ fontSize: "var(--nx-text-xs)", color: "var(--nx-text-secondary)" }}>
-                        NEXUS sets system volume to {ttsVolume}% while speaking, then restores it
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={ttsVolume}
-                        onChange={(e) => setTtsVolume(parseInt(e.target.value))}
-                        style={{ width: "120px", accentColor: "var(--nx-accent-blue)" }}
-                      />
-                      <span style={{ fontSize: "var(--nx-text-sm)", fontWeight: 600, minWidth: "36px", textAlign: "right" }}>{ttsVolume}%</span>
-                    </div>
-                  </div>
+            {!inTour && setupStep === "mic" && (
+              <>
+                <h1 className="ob-title">May I hear you?</h1>
+                <p className="ob-lede">I need the microphone to hear my name and your commands. I listen for my name on this computer; nothing is recorded before you call me.</p>
+                <div className={`ob-status ob-status--${micStatus}`} role="status">
+                  {micStatus === "checking" && <><span className="ob-spinner" />{micTesting ? "Please press Allow if your system asks." : "Checking the microphone…"}</>}
+                  {micStatus === "granted" && <><IconCheck />The microphone is ready.</>}
+                  {micStatus === "denied" && <><IconAlert />Microphone access is off. Turn it on in {IS_MAC ? "System Settings → Privacy & Security → Microphone" : "Windows Settings → Privacy → Microphone"}. I will notice the moment you do.</>}
+                  {micStatus === "no_device" && <><IconAlert />I cannot find a microphone. Connect one and try again.</>}
                 </div>
-
-
-                <div style={{ marginTop: "var(--nx-space-5)" }}>
-                  <h3 style={{ fontSize: "var(--nx-text-sm)", marginBottom: "var(--nx-space-2)" }}>Voice Lock (Optional)</h3>
-                  <VoiceEnrollment />
+                <div className="ob-row">
+                  {micStatus === "denied" && <button type="button" className="ob-btn" onClick={() => invoke("open_mic_settings").catch(() => {})}>{IS_MAC ? "Open System Settings" : "Open Windows Settings"}</button>}
+                  {(micStatus === "denied" || micStatus === "no_device") && <button type="button" className="ob-btn" onClick={() => void runMicCheck(false)}>Try again</button>}
                 </div>
-              </section>
-            </>
-          )}
+                {micStatus !== "granted" && micStatus !== "checking" && !micSkipped && (
+                  <button type="button" className="ob-link" onClick={() => { stopMicPoll(); setMicSkipped(true); }}>Continue without a microphone</button>
+                )}
+                {micSkipped && micStatus !== "granted" && <p className="ob-note">I will not hear you until the microphone is on. The hotkey and Command Hub still work.</p>}
+              </>
+            )}
 
-                    {/* 🔹 Step 3: Accounts 🔹 */}
-          {step === 3 && (
-            <div style={{ position: 'fixed', inset: 0, background: '#E2E2E2', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
-              <div className="installer-card">
-                
-                <div className="installer-header-icons">
-                  <div className="installer-icon-circle">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-                      <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
-                      <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
-                      <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
-                      <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z" fill="#EA4335"/>
-                    </svg>
-                    {oauthStatus.google?.connected && (
-                      <div className="installer-icon-checkmark">
-                        <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                      </div>
-                    )}
-                  </div>
-                  <div className="installer-icon-circle">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/>
-                    </svg>
-                    {oauthStatus.github?.connected && (
-                      <div className="installer-icon-checkmark">
-                        <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                      </div>
-                    )}
-                  </div>
+            {!inTour && setupStep === "train" && (
+              <TrainStep enrollment={enrollment} />
+            )}
+
+            {!inTour && setupStep === "keys" && (
+              <>
+                <h1 className="ob-title">Two free keys, if you wish.</h1>
+                <p className="ob-lede">I run without them. With them I am quicker, and I can look at your screen. They stay on this computer.</p>
+                <div className="ob-scroll">
+                  <KeyField
+                    label="Groq" placeholder="gsk_…" value={groqKey} onChange={setGroqKey} href="https://console.groq.com/keys"
+                    note="Faster answers and speech recognition. Your spoken commands are then sent to Groq."
+                  />
+                  <KeyField
+                    label="Gemini" placeholder="AIza…" value={geminiKey} onChange={setGeminiKey} href="https://aistudio.google.com/apikey"
+                    note="Lets me see your screen, about 500 looks a day. Screenshots are sent to Google when you ask."
+                  />
                 </div>
+              </>
+            )}
 
-                <div className="installer-title">Connect Integrations</div>
-                <div className="installer-subtitle">Connect your app accounts before you proceed.</div>
-
+            {!inTour && setupStep === "accounts" && (
+              <>
+                <h1 className="ob-title">Your accounts.</h1>
+                <p className="ob-lede">Optional. You may connect these later from Command Hub.</p>
+                <div className="ob-accounts">
+                  <AccountRow
+                    name="Google" icon={<IconGoogle />} connected={!!oauthStatus.google?.connected}
+                    busy={connecting === "google" ? connectingPhase : null}
+                    line={learnedIdentity.google?.email ?? learnedIdentity.google?.name ?? "Lets me greet you by name. Mail and calendar need one more step in Command Hub."}
+                    onConnect={() => void handleConnect("google")}
+                  />
+                  <AccountRow
+                    name="GitHub" icon={<IconGitHub />} connected={!!oauthStatus.github?.connected}
+                    busy={connecting === "github" ? connectingPhase : null}
+                    line={learnedIdentity.github?.name ?? learnedIdentity.github?.email ?? "Pull requests and repositories by voice."}
+                    onConnect={() => void handleConnect("github")}
+                  />
+                </div>
                 {(() => {
                   if (claiming && !identity) return null;
                   const banner: IdentityBanner | null = identity ? identityBanner(identity) : null;
-                  if (!banner) return null;
-                  const colors: Record<IdentityBanner["tone"], { bg: string; border: string; fg: string }> = {
-                    amber: { bg: "rgba(251,191,36,0.10)", border: "rgba(251,191,36,0.45)", fg: "#fbbf24" },
-                    green: { bg: "rgba(34,197,94,0.10)", border: "rgba(34,197,94,0.45)", fg: "#22c55e" },
-                    red: { bg: "rgba(239,68,68,0.10)", border: "rgba(239,68,68,0.45)", fg: "#ef4444" },
-                    dim: { bg: "rgba(148,163,184,0.08)", border: "rgba(148,163,184,0.35)", fg: "#94a3b8" },
-                  };
-                  const c = colors[banner.tone];
-                  return (
-                    <div
-                      style={{
-                        marginTop: 12, padding: "10px 14px", borderRadius: 10, textAlign: "left",
-                        background: c.bg, border: `1px solid ${c.border}`, color: c.fg,
-                      }}
-                    >
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>{banner.title}</div>
-                      <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>{banner.subtitle}</div>
-                    </div>
-                  );
+                  return banner ? <div className={`ob-banner ob-banner--${banner.tone}`}><strong>{banner.title}</strong><span>{banner.subtitle}</span></div> : null;
                 })()}
-
-                <div className="installer-list">
-                  <div className="installer-list-item" onClick={() => !oauthStatus.google?.connected && connecting !== "google" && handleConnect("google")}>
-                    <div className="installer-icon-circle">
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-                        <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
-                        <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
-                        <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
-                        <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z" fill="#EA4335"/>
-                      </svg>
-                      {oauthStatus.google?.connected && (
-                        <div className="installer-icon-checkmark">
-                          <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                        </div>
-                      )}
-                    </div>
-                    <div className="installer-list-item-content">
-                      <div className="installer-list-item-title">
-                        Google {oauthStatus.google?.connected && <span className="installer-badge">Connected</span>}
-                      </div>
-                      <div className="installer-list-item-subtitle">
-                        {connecting === "google" && connectingPhase === "opening" && "Opening Google..."}
-                        {connecting === "google" && connectingPhase === "waiting" && "Waiting for authorization..."}
-                        {connecting === "google" && connectingPhase === "done" && "Connected!"}
-                        {connecting !== "google" && (oauthStatus.google?.connected
-                          ? (learnedIdentity.google?.email ?? learnedIdentity.google?.name ?? "Connected — learning who you are…")
-                          : "Gmail, Calendar & Meet (powers Worker cloud features)")}
-                      </div>
-                    </div>
-                    {!oauthStatus.google?.connected && connecting !== "google" && (
-                      <div className="installer-list-item-chevron">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-                      </div>
-                    )}
-                    {connecting === "google" && (
-                      <div className="installer-list-item-spinner" style={{ width: 16, height: 16, border: "2px solid var(--ui-border-strong)", borderTopColor: "#3b82f6", borderRadius: "50%", animation: "nx-spin 0.8s linear infinite" }} />
-                    )}
-                  </div>
-
-                  <div className="installer-list-item" onClick={() => !oauthStatus.github?.connected && connecting !== "github" && handleConnect("github")}>
-                    <div className="installer-icon-circle">
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/>
-                      </svg>
-                      {oauthStatus.github?.connected && (
-                        <div className="installer-icon-checkmark">
-                          <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                        </div>
-                      )}
-                    </div>
-                    <div className="installer-list-item-content">
-                      <div className="installer-list-item-title">
-                        GitHub {oauthStatus.github?.connected && <span className="installer-badge">Connected</span>}
-                      </div>
-                      <div className="installer-list-item-subtitle">
-                        {connecting === "github" && connectingPhase === "opening" && "Opening GitHub..."}
-                        {connecting === "github" && connectingPhase === "waiting" && "Waiting for authorization..."}
-                        {connecting === "github" && connectingPhase === "done" && "Connected!"}
-                        {connecting !== "github" && (oauthStatus.github?.connected
-                          ? (learnedIdentity.github?.name ?? learnedIdentity.github?.email ?? "Connected — learning who you are…")
-                          : "Code, PRs & repos (powers Worker cloud features)")}
-                      </div>
-                    </div>
-                    {!oauthStatus.github?.connected && connecting !== "github" && (
-                      <div className="installer-list-item-chevron">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-                      </div>
-                    )}
-                    {connecting === "github" && (
-                      <div className="installer-list-item-spinner" style={{ width: 16, height: 16, border: "2px solid var(--ui-border-strong)", borderTopColor: "#3b82f6", borderRadius: "50%", animation: "nx-spin 0.8s linear infinite" }} />
-                    )}
-                  </div>
-                </div>
-
-                {/* What NEXUS learned (50% bootstrap): real identity from
-                    each connection, source-tagged, audit-visible. Phone and
-                    address appear only if shared in your Google Account. */}
                 {(learnedIdentity.google || learnedIdentity.github) && (
-                  <div className="installer-learned">
-                    <div className="installer-learned-title">What NEXUS learned about you</div>
-                    {learnedIdentity.google && (
-                      <div className="installer-learned-row">
-                        {learnedIdentity.google.picture && (
-                          <img src={learnedIdentity.google.picture} alt="" className="installer-learned-avatar" />
-                        )}
-                        <span>
-                          {learnedIdentity.google.name ?? learnedIdentity.google.email ?? "Google account"}
-                          {learnedIdentity.google.email && learnedIdentity.google.name ? ` · ${learnedIdentity.google.email}` : ""}
-                          {" — from Google"}
-                        </span>
-                      </div>
-                    )}
-                    {learnedIdentity.github && (
-                      <div className="installer-learned-row">
-                        {learnedIdentity.github.picture && (
-                          <img src={learnedIdentity.github.picture} alt="" className="installer-learned-avatar" />
-                        )}
-                        <span>
-                          {learnedIdentity.github.name ?? learnedIdentity.github.email ?? "GitHub account"}
-                          {" — from GitHub"}
-                        </span>
-                      </div>
-                    )}
-                    <div className="installer-learned-note">
-                      Stored on this device only. Review anytime: “what do you remember about me”.
+                  <p className="ob-note">Kept on this device only. Ask me “what do you remember about me” to review it.</p>
+                )}
+              </>
+            )}
+
+            {!inTour && setupStep === "privacy" && (
+              <>
+                <h1 className="ob-title">What stays, and what leaves.</h1>
+                <div className="ob-scroll">
+                  <div className="ob-ledger">
+                    <div>
+                      <h2 className="ob-ledger-head">Stays on this computer</h2>
+                      <ul>
+                        <li>Listening for my name</li>
+                        <li>Your memory, encrypted</li>
+                        <li>Your voice profile</li>
+                        <li>Camera frames in Hand mode</li>
+                        <li>The log of file actions</li>
+                      </ul>
+                    </div>
+                    <div>
+                      <h2 className="ob-ledger-head">Leaves only when used</h2>
+                      <ul>
+                        <li>Spoken commands, to Groq, with a Groq key</li>
+                        <li>My replies, as text, to Microsoft's voice service</li>
+                        <li>Questions, to Cerebras, Groq or Gemini, or the NEXUS service</li>
+                        <li>Screenshots, to Google Gemini, when you ask</li>
+                        <li>Sign-ins, through the NEXUS service</li>
+                      </ul>
                     </div>
                   </div>
-                )}
-
-                <button className="installer-btn-proceed" onClick={handleFinish}>
-                  Proceed
-                </button>
-
-                <div className="installer-footer">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
-                  Powered by NEXUS
+                  <p className="ob-note">No analytics. Command Hub → Memory logs every cloud request.</p>
                 </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* 🔹 Footer navigation 🔹 */}
-        {step !== 3 && (
-          <div className="setup-footer">
-            {step > 0 ? (
-              <button className="setup-btn" onClick={() => setStep((step - 1) as Step)}>
-                ← Back
-              </button>
-            ) : (
-              <div />
+              </>
             )}
-            <div style={{ display: "flex", alignItems: "center", gap: "var(--nx-space-3)" }}>
-              {saved && <span className="setup-saved">Ready!</span>}
-              {step < 3 ? (
-                <button
-                  className="setup-btn setup-btn--primary"
-                  disabled={step === 1 && !canAdvanceFromPermissions}
-                  onClick={async () => {
-                    await saveAllSettings();
-                    setStep((step + 1) as Step);
-                  }}
-                >
-                  Continue →
-                </button>
-              ) : (
-                <button className="setup-btn setup-btn--primary" style={{ padding: "10px 24px" }} onClick={handleFinish}>
-                  🚀 Launch Assistant
-                </button>
-              )}
-            </div>
+
+            {inTour && tourStep === "place" && (
+              <>
+                <h1 className="ob-title">This is where I will appear.</h1>
+                <p className="ob-lede">When you call me, I rise here, in the ring. When I have nothing to say, I keep out of your way.</p>
+              </>
+            )}
+
+            {inTour && tourStep === "wake" && (
+              <>
+                <h1 className="ob-title">Call me.</h1>
+                <p className="ob-lede">Say <q>Nexus, {TRY_PHRASE}</q>. Or press <Keys keys={[MOD, "Space"]} /> and say <q>{TRY_PHRASE}</q>.</p>
+                <ol className="ob-checks">
+                  <li className={heard ? "is-done" : "is-wait"}>{heard ? <IconCheck /> : <span className="ob-pending" />}I hear my name</li>
+                  <li className={reply ? "is-done" : "is-wait"}>{reply ? <IconCheck /> : <span className="ob-pending" />}I carry it out</li>
+                </ol>
+                {reply && <blockquote className="ob-reply">{reply}</blockquote>}
+                {tryError && !reply && <p className="ob-note ob-note--warn">{tryError} Try once more, or continue.</p>}
+              </>
+            )}
+
+            {inTour && tourStep === "control" && (
+              <>
+                <h1 className="ob-title">You are in charge.</h1>
+                <dl className="ob-controls">
+                  <dt>Stop me</dt><dd>Press <Keys keys={[MOD, "Space"]} />, or simply start talking.</dd>
+                  <dt>Command Hub</dt><dd>Press <Keys keys={[MOD, "Shift", "S"]} />, or say <q>open command hub</q>.</dd>
+                  <dt>My manner</dt><dd>Say <q>talk like a friend</q> or <q>be formal</q>.</dd>
+                  <dt>Clear the screen</dt><dd>Press <Keys keys={[MOD, ALT, "X"]} /> to remove my overlay at once.</dd>
+                </dl>
+              </>
+            )}
+
+            {inTour && tourStep === "features" && (
+              <>
+                <h1 className="ob-title">Everything I can do.</h1>
+                <div className="ob-scroll ob-scroll--tall">
+                  <FeatureList
+                    chapters={FEATURE_CHAPTERS}
+                    open={openChapter}
+                    onToggle={(id) => setOpenChapter((cur) => (cur === id ? null : id))}
+                    extra={{
+                      agents: (
+                        <Toggle
+                          label="Connect coding agents automatically"
+                          note="Lets me tell you when Claude, Codex and others finish. I change their settings and keep a backup."
+                          checked={agentAutoHook}
+                          onChange={setAgentAutoHook}
+                        />
+                      ),
+                    }}
+                  />
+                </div>
+              </>
+            )}
+
+            {inTour && tourStep === "done" && (
+              <>
+                <h1 className="ob-title">At your service.</h1>
+                <p className="ob-lede">Call me whenever you need me. Say <q>open settings</q> to change anything we set up today.</p>
+                <Toggle label={IS_MAC ? "Start NEXUS when you log in" : "Start NEXUS with Windows"} checked={autostart} onChange={setAutostart} />
+              </>
+            )}
           </div>
-        )}
+
+          <footer className="ob-foot">
+            {!inTour ? (
+              <>
+                {setupIndex > 0 ? <button type="button" className="ob-btn ob-btn--ghost" onClick={() => void goSetup(SETUP_STEPS[setupIndex - 1])}>Back</button> : <span />}
+                <SetupPrimary
+                  step={setupStep}
+                  micReady={micStatus === "granted" || micSkipped}
+                  enrolling={enrollment.enrolling}
+                  trained={!!(enrollment.success || enrollment.status?.enrolled)}
+                  onNext={() => (setupStep === "privacy" ? void startHandoff() : void goSetup(SETUP_STEPS[setupIndex + 1]))}
+                />
+              </>
+            ) : (
+              <>
+                {tourIndex > 0 ? <button type="button" className="ob-btn ob-btn--ghost" onClick={() => setTourStep(TOUR_STEPS[tourIndex - 1])}>Back</button> : <span />}
+                {tourStep === "done" ? (
+                  <button type="button" className="ob-btn ob-btn--primary" onClick={() => void handleFinish()}>Finish</button>
+                ) : (
+                  <button
+                    type="button"
+                    className={`ob-btn ${tourStep === "wake" && !reply ? "" : "ob-btn--primary"}`}
+                    onClick={() => setTourStep(TOUR_STEPS[tourIndex + 1])}
+                  >
+                    {tourStep === "wake" && !reply ? "Skip this" : "Continue"}
+                  </button>
+                )}
+              </>
+            )}
+          </footer>
+          </div>
+        </section>
+      )}
     </div>
   );
 }
 
-function StepHeader({ step }: { step: Step }) {
+// ─── Steps and parts ─────────────────────────────────────────────
+
+function SetupPrimary({ step, micReady, enrolling, trained, onNext }: { step: SetupStep; micReady: boolean; enrolling: boolean; trained: boolean; onNext: () => void }) {
+  // Until the voice is recorded, "Start" in the step is the primary action and moving on is the quiet one.
+  const skipTraining = step === "train" && !trained;
+  const label = step === "welcome" ? "Begin" : step === "privacy" ? "Show me around" : skipTraining ? "Skip for now" : "Continue";
   return (
-    <div className="setup-step-header">
-      <div className="setup-step-indicator">
-        {STEP_LABELS.map((label, i) => (
-          <div key={label} style={{ display: "flex", alignItems: "center", gap: "var(--nx-space-2)", flex: i < 3 ? 1 : undefined }}>
-            <div className={`setup-step-dot ${i === step ? "setup-step-dot--active" : ""} ${i < step ? "setup-step-dot--completed" : ""}`} />
-            {i < 3 && <div className={`setup-step-bar ${i < step ? "setup-step-bar--completed" : ""}`} />}
+    <button
+      type="button"
+      className={`ob-btn ${skipTraining ? "ob-btn--ghost" : "ob-btn--primary"}`}
+      disabled={(step === "mic" && !micReady) || enrolling}
+      onClick={onNext}
+    >
+      {label}
+    </button>
+  );
+}
+
+function TrainStep({ enrollment }: { enrollment: ReturnType<typeof useVoiceEnrollment> }) {
+  const { status, enrolling, currentClip, recording, countdown, retryHint, error, success, micRoute, start, cancel } = enrollment;
+  const done = !enrolling && (success || status?.enrolled);
+  const sentence = currentClip > 0 ? ENROLLMENT_PHRASES[currentClip - 1] : ENROLLMENT_PHRASES[0];
+  return (
+    <>
+      <h1 className="ob-title">Teach me your voice. <span className="ob-tag">Beta</span></h1>
+      {!enrolling && !done && (
+        <p className="ob-lede">Read ten short sentences aloud, about a minute. I learn how you sound, so I can tell you from others later. Your voice profile stays on this computer.</p>
+      )}
+      {enrolling && (
+        <div className="ob-train" aria-live="polite">
+          <p className="ob-sentence">“{sentence}”</p>
+          <p className="ob-train-cue">
+            {countdown > 0 ? `Get ready… ${countdown}` : recording ? (currentClip >= 8 ? "Speak now, from a little farther back" : "Speak now") : "Listening back…"}
+          </p>
+          <div className="ob-dots" aria-label={`Sentence ${currentClip} of ${NUM_CLIPS}`}>
+            {Array.from({ length: NUM_CLIPS }, (_, i) => (
+              <span key={i} className={i + 1 < currentClip ? "is-done" : i + 1 === currentClip ? "is-now" : ""} />
+            ))}
           </div>
-        ))}
+        </div>
+      )}
+      {done && (
+        <div className="ob-status ob-status--granted" role="status">
+          <IconCheck />{success ? "I know your voice now." : "Your voice is already enrolled."} Voice Lock stays off while it is in Beta; turn it on in Command Hub → Audio.
+        </div>
+      )}
+      {micRoute?.bluetooth_warning && <p className="ob-note ob-note--warn">{micRoute.device_name} is a Bluetooth headset. Its narrow audio blurs your voice; the built-in microphone is better for this.</p>}
+      {retryHint && <p className="ob-note ob-note--warn">{retryHint}</p>}
+      {error && !enrolling && <p className="ob-note ob-note--warn">{error}</p>}
+      <div className="ob-row">
+        {!enrolling && <button type="button" className={`ob-btn ${done ? "" : "ob-btn--primary"}`} onClick={() => void start()}>{done ? "Record again" : error ? "Try again" : "Start"}</button>}
+        {enrolling && <button type="button" className="ob-btn ob-btn--ghost" onClick={cancel}>Stop</button>}
       </div>
-      <div className="setup-step-label">Step {step + 1} of 4</div>
-      <div className="setup-step-title">{STEP_LABELS[step]}</div>
+    </>
+  );
+}
+
+function FeatureList({ chapters, open, onToggle, extra }: { chapters: FeatureChapter[]; open: string | null; onToggle: (id: string) => void; extra?: Record<string, React.ReactNode> }) {
+  const everyday = chapters.filter((c) => !c.developer);
+  const developer = chapters.filter((c) => c.developer);
+  const row = (c: FeatureChapter) => {
+    const isOpen = open === c.id;
+    return (
+      <li
+        key={c.id}
+        className={`ob-feature ${isOpen ? "is-open" : ""}`}
+        ref={isOpen ? (el) => el?.scrollIntoView({ block: "nearest", behavior: "smooth" }) : undefined}
+      >
+        <button type="button" className="ob-feature-head" aria-expanded={isOpen} onClick={() => onToggle(c.id)}>
+          <span className="ob-feature-title">{c.title}</span>
+          {c.beta && <span className="ob-tag">Beta</span>}
+          <IconChevron />
+        </button>
+        <div className="ob-feature-body" hidden={!isOpen}>
+          <p>{c.line}</p>
+          <ul className="ob-phrases">{c.phrases.map((p) => <li key={p}><q>{p}</q></li>)}</ul>
+          {c.needs && <p className="ob-needs">{c.needs}</p>}
+          {extra?.[c.id]}
+        </div>
+      </li>
+    );
+  };
+  return (
+    <>
+      <ul className="ob-features">{everyday.map(row)}</ul>
+      <h2 className="ob-ledger-head ob-dev-head">For developers</h2>
+      <ul className="ob-features">{developer.map(row)}</ul>
+    </>
+  );
+}
+
+function KeyField({ label, placeholder, value, onChange, href, note }: { label: string; placeholder: string; value: string; onChange: (v: string) => void; href: string; note: string }) {
+  return (
+    <label className="ob-field">
+      <span className="ob-field-label">{label}<a href={href} target="_blank" rel="noreferrer">Get a free key</a></span>
+      <input type="password" autoComplete="off" spellCheck={false} placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} />
+      <span className="ob-field-note">{note}</span>
+    </label>
+  );
+}
+
+function AccountRow({ name, icon, connected, busy, line, onConnect }: { name: string; icon: React.ReactNode; connected: boolean; busy: "opening" | "waiting" | "done" | null; line: string; onConnect: () => void }) {
+  const status = busy === "opening" ? `Opening ${name}…` : busy === "waiting" ? "Waiting for you to approve in the browser…" : busy === "done" ? "Connected." : line;
+  return (
+    <div className="ob-account">
+      <span className="ob-account-icon">{icon}</span>
+      <span className="ob-account-text"><span className="ob-account-name">{name}</span><span className="ob-account-line">{status}</span></span>
+      {connected ? <span className="ob-tag ob-tag--ok">Connected</span> : busy ? <span className="ob-spinner" /> : <button type="button" className="ob-btn ob-btn--small" onClick={onConnect}>Connect</button>}
     </div>
   );
 }
+
+function Toggle({ label, note, checked, onChange }: { label: string; note?: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className="ob-toggle">
+      <span className="ob-toggle-text"><span>{label}</span>{note && <span className="ob-field-note">{note}</span>}</span>
+      <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span className="ob-switch" aria-hidden="true" />
+    </label>
+  );
+}
+
+function Progress({ count, index }: { count: number; index: number }) {
+  return (
+    <div className="ob-progress" role="progressbar" aria-valuemin={1} aria-valuemax={count} aria-valuenow={index + 1}>
+      {Array.from({ length: count }, (_, i) => <span key={i} className={i < index ? "is-done" : i === index ? "is-now" : ""} />)}
+    </div>
+  );
+}
+
+function Keys({ keys }: { keys: string[] }) {
+  return <span className="ob-keys">{keys.map((k) => <kbd key={k}>{k}</kbd>)}</span>;
+}
+
+// ─── Icons (one stroke family, 1.75 px) ─────────────────────────
+
+const svgProps = { width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.75, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+const IconCheck = () => <svg {...svgProps}><polyline points="20 6 9 17 4 12" /></svg>;
+const IconAlert = () => <svg {...svgProps}><circle cx="12" cy="12" r="9" /><line x1="12" y1="8" x2="12" y2="12.5" /><line x1="12" y1="16" x2="12" y2="16" /></svg>;
+const IconPlay = () => <svg {...svgProps}><polygon points="8 5 19 12 8 19 8 5" /></svg>;
+const IconStop = () => <svg {...svgProps}><rect x="7" y="7" width="10" height="10" rx="1.5" /></svg>;
+const IconChevron = () => <svg {...svgProps} className="ob-chevron"><polyline points="9 6 15 12 9 18" /></svg>;
+const IconGitHub = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z" />
+  </svg>
+);
+const IconGoogle = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4" />
+    <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853" />
+    <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05" />
+    <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z" fill="#EA4335" />
+  </svg>
+);

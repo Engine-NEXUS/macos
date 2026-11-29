@@ -1120,6 +1120,9 @@ mod mac_accessibility {
             .map(|s| unsafe { mac::string_of(s.0) })
             .unwrap_or_default();
         is_secure_focus(role.as_deref(), &subrole)
+    }
+}
+
 fn run_query(
     query: &TargetQuery,
     expected_id: Option<&str>,
@@ -1519,6 +1522,8 @@ mod tests {
         }
         assert_eq!(pointer, pointer_after, "an accessibility press never moves the pointer");
         assert!(display.iter().any(|t| t.trim() == "10"), "7 + 3 should show 10, got {display:?}");
+    }
+
     #[test]
     fn contextual_targets_and_spoken_choices_keep_typed_scope() {
         let task = parse("click Open button in Toolbar").unwrap();

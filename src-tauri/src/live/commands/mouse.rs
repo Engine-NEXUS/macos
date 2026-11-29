@@ -607,6 +607,20 @@ mod unix_stub {
     pub fn current_pos() -> Option<(i32, i32)> {
         None
     }
+
+    /// Non-Windows: UIA ghost clicks are Windows-only; callers report this instead of acting.
+    pub async fn ghost_click<R: tauri::Runtime>(
+        _app: tauri::AppHandle<R>,
+        _app_title: &str,
+        _element: &str,
+    ) -> Result<String, String> {
+        Err("Ghost clicks by element name are Windows-only for now.".to_string())
+    }
+
+    /// Non-Windows: no UIA element resolution; vision falls back to its screenshot path.
+    pub fn resolve_element(_name: &str) -> Option<crate::screen::UiElement> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]

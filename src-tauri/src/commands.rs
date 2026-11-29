@@ -72,6 +72,8 @@ pub fn open_setup_window<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), String> {
     let win = crate::dyn_windows::get_or_create_window(&app, crate::dyn_windows::WindowConfig::setup())?;
+    // The onboarding is a spotlight tour drawn over the whole desktop: cover the monitor the orb lives on.
+    crate::stage::cover_primary_monitor(&win, "setup");
     win.show().map_err(|e| e.to_string())?;
     win.set_focus().map_err(|e| e.to_string())?;
     Ok(())
@@ -236,6 +238,10 @@ mod voice_profile_commands {
                 enrolled: false,
                 num_clips: 0,
                 threshold: voice_profile::DEFAULT_THRESHOLD,
+                vt_threshold: voice_profile::DEFAULT_THRESHOLD,
+                turn_threshold: voice_profile::DEFAULT_THRESHOLD,
+                model_id: voice_profile::LEGACY_OWW_MODEL_ID.to_string(),
+                embedding_dim: voice_profile::LEGACY_OWW_DIM,
                 created_at: 0,
                 updated_at: 0,
                 wake_variants: vec!["nexus".to_string()],
@@ -249,6 +255,10 @@ mod voice_profile_commands {
             enrolled: profile.is_valid(),
             num_clips: profile.num_clips,
             threshold: profile.threshold,
+            vt_threshold: profile.effective_vt_threshold(),
+            turn_threshold: profile.effective_turn_threshold(),
+            model_id: profile.model_id.clone(),
+            embedding_dim: profile.embedding_dim,
             created_at: profile.created_at,
             updated_at: profile.updated_at,
             wake_variants: profile.wake_variants,
@@ -462,6 +472,10 @@ mod oww_voice_profile_commands {
                 enrolled: false,
                 num_clips: 0,
                 threshold: voice_profile::DEFAULT_THRESHOLD,
+                vt_threshold: voice_profile::DEFAULT_THRESHOLD,
+                turn_threshold: voice_profile::DEFAULT_THRESHOLD,
+                model_id: voice_profile::LEGACY_OWW_MODEL_ID.to_string(),
+                embedding_dim: voice_profile::LEGACY_OWW_DIM,
                 created_at: 0,
                 updated_at: 0,
                 wake_variants: vec!["nexus".to_string()],
@@ -475,6 +489,10 @@ mod oww_voice_profile_commands {
             enrolled: profile.is_valid(),
             num_clips: profile.num_clips,
             threshold: profile.threshold,
+            vt_threshold: profile.effective_vt_threshold(),
+            turn_threshold: profile.effective_turn_threshold(),
+            model_id: profile.model_id.clone(),
+            embedding_dim: profile.embedding_dim,
             created_at: profile.created_at,
             updated_at: profile.updated_at,
             wake_variants: profile.wake_variants,
@@ -482,9 +500,49 @@ mod oww_voice_profile_commands {
         })
     }
 
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct EnrollmentMicRoute {
+        pub device_name: String,
+        pub bluetooth_warning: bool,
+    }
+
+    /// IPC: Check active default mic route and warn (without blocking) on Bluetooth HFP/SCO.
+    #[tauri::command]
+    pub fn check_enrollment_mic_route() -> EnrollmentMicRoute {
+        let (device_name, bluetooth_warning) = crate::wakeword_oww::active_input_device_route();
+        EnrollmentMicRoute {
+            device_name,
+            bluetooth_warning,
+        }
+    }
+
+    /// IPC: Validate a single 16 kHz enrollment clip before accepting it in the wizard.
+    #[tauri::command]
+    pub fn validate_enrollment_clip<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        samples: Vec<f32>,
+    ) -> voice_profile::ClipQualityReport {
+        let res_dir = app.path().resource_dir().ok();
+        let acoustic = crate::acoustic_profile::AcousticProfile::load_or_default(res_dir.as_deref());
+        voice_profile::validate_enrollment_clip(&samples, Some(acoustic.measured_noise_floor_rms))
+    }
+
+    /// IPC: Capture one enrollment clip natively via Rust `cpal` (falls back to WebAudio on `cpal_unavailable`).
+    #[tauri::command]
+    pub async fn record_enrollment_clip_native<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        max_ms: Option<u64>,
+    ) -> Result<Vec<f32>, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::wakeword_oww::record_enrollment_clip_native(&app, max_ms.unwrap_or(4500))
+        })
+        .await
+        .map_err(|e| format!("Enrollment capture task failed: {e}"))?
+    }
+
     /// IPC: Enroll the user's voice for speaker verification.
-    /// Accepts ten audio clips (16kHz mono f32): five enrollment recordings
-    /// and five held-out owner recordings for provisional calibration.
+    /// Accepts 8..=10 audio clips (16kHz mono f32): five enrollment recordings
+    /// and 3..=5 held-out owner recordings for provisional calibration.
     #[tauri::command]
     pub async fn enroll_voice<R: Runtime>(
         app: tauri::AppHandle<R>,
@@ -494,32 +552,45 @@ mod oww_voice_profile_commands {
         if threshold.is_some() {
             return Err("Manual speaker thresholds are no longer supported".to_string());
         }
-        if clips.len() != 10 || clips.iter().any(|clip| {
-            !(16_000..=80_000).contains(&clip.len())
+        if !(8..=10).contains(&clips.len()) || clips.iter().any(|clip| {
+            !(16_000..=128_000).contains(&clip.len())
                 || clip.iter().any(|sample| !sample.is_finite() || sample.abs() > 1.0)
         }) {
-            return Err("Record ten valid 1–5 second clips: five for enrollment and five held out".to_string());
+            return Err("Record 8–10 valid 1–8 second clips: five for enrollment and three to five held out".to_string());
         }
+        let n_clips = clips.len();
         let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let profile_path = voice_profile::resolve_profile_path(&dir);
 
         let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
-        let embeddings = tauri::async_runtime::spawn_blocking(move || {
-            crate::wakeword_oww::enrollment_embeddings(&resource_dir, &clips)
+        let extracted = tauri::async_runtime::spawn_blocking(move || {
+            crate::wakeword_oww::enrollment_embeddings_with_model(&resource_dir, &clips)
         }).await.map_err(|error| format!("Enrollment worker failed: {error}"))?
             .map_err(|error| error.to_string())?;
 
-        if embeddings.len() != 10 {
-            return Err("Could not extract all ten voice embeddings".to_string());
+        if extracted.embeddings.len() != n_clips {
+            return Err("Could not extract all voice embeddings".to_string());
         }
 
-        let calibrated_threshold = voice_profile::calibrate_owner_threshold(&embeddings[..5], &embeddings[5..])
-            .map_err(|e| e.to_string())?;
+        let (vt_thr, turn_thr) = voice_profile::calibrate_dual_thresholds(
+            &extracted.embeddings[..5],
+            &extracted.embeddings[5..],
+            &extracted.embeddings[5..],
+        )
+        .map_err(|e| e.to_string())?;
         // Held-out recordings never enter the stored profile.
         let mut verifier = voice_profile::SpeakerVerifier::for_enrollment(profile_path);
         verifier
-            .enroll(embeddings[..5].to_vec(), calibrated_threshold, vec!["nexus".to_string(), "hey nexus".to_string(), "ok nexus".to_string()])
+            .enroll_with_model(
+                extracted.embeddings[..5].to_vec(),
+                vt_thr,
+                Some(vt_thr),
+                Some(turn_thr),
+                extracted.model_id,
+                extracted.embedding_dim,
+                vec!["nexus".to_string(), "hey nexus".to_string(), "ok nexus".to_string()],
+            )
             .map_err(|e| e.to_string())?;
 
         let captured: Vec<String> = verifier
@@ -527,7 +598,7 @@ mod oww_voice_profile_commands {
             .map(|p| p.wake_variants.clone())
             .unwrap_or_default();
 
-        tracing::info!("Voice profile enrolled (5 clips + 5 held out, threshold {:.2})", calibrated_threshold);
+        tracing::info!("Voice profile enrolled (5 clips + {} held out, threshold {:.2})", n_clips - 5, vt_thr);
         Ok(captured)
     }
 

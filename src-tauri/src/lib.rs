@@ -81,6 +81,7 @@ pub mod wake_eval;
 #[cfg(all(feature = "wakeword-oww", not(feature = "mock-wake")))]
 pub mod voice_eval;
 // Phase D: Speaker verification module (voice profile enrollment + cosine similarity)
+pub(crate) mod speaker_encoder;
 pub(crate) mod voice_profile;
 pub(crate) mod capture_audit;
 pub(crate) mod acoustic_profile;
@@ -564,10 +565,7 @@ pub fn run() {
             }
 
             if is_setup {
-                if let Ok(win) = crate::dyn_windows::get_or_create_window(&app, crate::dyn_windows::WindowConfig::setup()) {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                let _ = crate::commands::open_setup_window(app.clone());
             } else if is_settings {
                 // Open the settings sidebar (liquid-glass, 720x1000)
                 let app_clone = app.clone();
@@ -1290,10 +1288,7 @@ pub fn run() {
                 // it's a stage-hosted div instead of its own window; it
                 // simply never shows itself during setup since nothing
                 // tells it to wake.
-                if let Ok(win) = crate::dyn_windows::get_or_create_window(app.handle(), crate::dyn_windows::WindowConfig::setup()) {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                let _ = crate::commands::open_setup_window(app.handle().clone());
             } else {
                 // ─── --background flag: silent tray-only startup ────────
                 //
@@ -1617,6 +1612,9 @@ pub fn run() {
             live::live_ghost_calibrate,
             // Phase D: OWW voice profile commands (speaker verification)
             commands::get_voice_profile_status,
+            commands::check_enrollment_mic_route,
+            commands::validate_enrollment_clip,
+            commands::record_enrollment_clip_native,
             commands::enroll_voice,
             commands::delete_voice_profile,
             // Selective hitbox registry (live_glass) & Adaptive Luminance commands.

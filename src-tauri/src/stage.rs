@@ -311,25 +311,34 @@ pub fn stage_target_rect(monitor_pos: (i32, i32), monitor_size: (u32, u32)) -> O
 /// 100 %. At 125 % or 150 %, or on another resolution, it was too big or too small, and the captions (placed as a fraction of
 /// the stage height) could land off the visible screen. Fit it to the primary monitor on every show.
 fn fit_to_primary_monitor<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    if let Some((w, h)) = cover_primary_monitor(win, "stage") {
+        HITBOXES.lock().set_screen(w as i32, h as i32);
+    }
+}
+
+/// Place and size `win` over the primary monitor (physical px), the same rectangle the stage covers, so the
+/// window's CSS pixels line up with the orb rect. Shared by the stage and the onboarding (setup) window.
+/// Returns the covered size, or `None` (window left as configured) when no usable monitor is reported.
+pub fn cover_primary_monitor<R: Runtime>(win: &tauri::WebviewWindow<R>, label: &str) -> Option<(u32, u32)> {
     let Ok(Some(monitor)) = win.primary_monitor() else {
-        tracing::warn!("stage: no primary monitor reported; keeping the configured size");
-        return;
+        tracing::warn!("{label}: no primary monitor reported; keeping the configured size");
+        return None;
     };
     let pos = monitor.position();
     let size = monitor.size();
     let Some((x, y, w, h)) = stage_target_rect((pos.x, pos.y), (size.width, size.height)) else {
-        tracing::warn!("stage: primary monitor reported an empty size; keeping the configured size");
-        return;
+        tracing::warn!("{label}: primary monitor reported an empty size; keeping the configured size");
+        return None;
     };
-    HITBOXES.lock().set_screen(w as i32, h as i32);
     let moved = win.set_position(tauri::PhysicalPosition::new(x, y));
     let sized = win.set_size(tauri::PhysicalSize::new(w, h));
     tracing::info!(
-        "stage: fitted to the primary monitor {w}x{h} at ({x},{y}), scale {} (position ok={}, size ok={})",
+        "{label}: fitted to the primary monitor {w}x{h} at ({x},{y}), scale {} (position ok={}, size ok={})",
         monitor.scale_factor(),
         moved.is_ok(),
         sized.is_ok()
     );
+    Some((w, h))
 }
 
 pub fn stage_show_sync<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
