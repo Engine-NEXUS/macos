@@ -11,6 +11,9 @@ pub mod commands {
         pub fn press_hotkey(_: &[&str]) -> Result<(), String> {
             Err("boundary".into())
         }
+        pub fn press_shortcut(_: &[&str]) -> Result<(), String> {
+            Err("boundary".into())
+        }
     }
     pub mod window {
         #[cfg(windows)]
