@@ -30,6 +30,53 @@ pub fn init_disk_cache(app_data: &std::path::Path) {
     let _ = DISK_DIR.set(crate::tts_cache_disk::dir_for(app_data));
 }
 
+static DUCK_GAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+static DUCK_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn duck(on: bool) {
+    if on {
+        DUCK_GAIN.store(250, Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        DUCK_UNTIL_MS.store(now_ms + 5000, Ordering::Relaxed);
+    } else {
+        DUCK_GAIN.store(1000, Ordering::Relaxed);
+        DUCK_UNTIL_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn duck_gain(on: bool, now_ms: u64, until_ms: u64) -> f32 {
+    if !on {
+        1.0
+    } else if now_ms < until_ms {
+        0.25
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn is_ducked() -> bool {
+    let on = DUCK_GAIN.load(Ordering::Relaxed) < 1000;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let until_ms = DUCK_UNTIL_MS.load(Ordering::Relaxed);
+    duck_gain(on, now_ms, until_ms) < 1.0
+}
+
+pub(crate) fn apply_duck(sink: &rodio::Sink) {
+    let ducked = is_ducked();
+    let gain = if ducked { 0.25 } else { 1.0 };
+    if !ducked && DUCK_GAIN.load(Ordering::Relaxed) < 1000 {
+        DUCK_GAIN.store(1000, Ordering::Relaxed);
+        DUCK_UNTIL_MS.store(0, Ordering::Relaxed);
+    }
+    sink.set_volume(crate::quiet::gain(gain));
+}
+
 /// Speech calls in flight (speak_text / speak_cached). Background cache rendering waits for 0 so it
 /// never competes with a line the user is waiting for.
 static LIVE_SPEECH: AtomicUsize = AtomicUsize::new(0);
@@ -465,7 +512,8 @@ pub async fn pregenerate_cache(
     // the first 429 (the rest are rendered locally and upgraded on a later boot).
     let mut cloud_throttled = false;
 
-    for phrase in CACHED_PHRASES {
+    // the stock lines plus the wording banks of the logon question and its answers (all short, all cacheable)
+    for phrase in CACHED_PHRASES.iter().copied().chain(crate::memcore::phrase_bank::stock_lines()) {
         // 1. disk
         if let Some(audio) = disk_lookup(phrase, voice).await {
             let cloud_available = crate::tts_health::edge_recently_ok()
@@ -534,6 +582,58 @@ pub async fn pregenerate_cache(
     );
 }
 
+/// Make sure a short line is ready to play with nothing left to synthesise: in the memory cache or on disk, else rendered
+/// now with the cloud voice and kept. Used while the greeting plays, so the line that follows it starts at once. `true` when
+/// the line is (now) cached. Never blocks speech that is already being prepared (bounded cloud wait).
+pub async fn prepare_line<R: tauri::Runtime>(app: &tauri::AppHandle<R>, text: &str) -> bool {
+    if !crate::tts_cache_disk::cacheable(text) {
+        return false;
+    }
+    prepare_inner(app, text, false).await
+}
+
+/// The same for a line that may hold private text (the daily briefing: mail subjects, calendar items): rendered into the
+/// MEMORY cache only, never written to the disk cache, and gone when NEXUS exits. Any length.
+pub async fn prepare_private_line<R: tauri::Runtime>(app: &tauri::AppHandle<R>, text: &str) -> bool {
+    prepare_inner(app, text, true).await
+}
+
+async fn prepare_inner<R: tauri::Runtime>(app: &tauri::AppHandle<R>, text: &str, private: bool) -> bool {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<TtsState>() else { return false };
+    let cache_arc = state.cache.clone();
+    let voice = crate::commands::read_edge_tts_voice(app);
+    if cache_arc.lock().await.contains_key(text) {
+        return true;
+    }
+    if !private {
+        if let Some(audio) = disk_lookup(text, &voice).await {
+            cache_arc.lock().await.insert(text.to_string(), audio);
+            return true;
+        }
+    }
+    if crate::tts_health::edge_degraded() {
+        return false;
+    }
+    // a long briefing takes longer to render than a one-line question
+    let limit = if private { 14 } else { 6 };
+    match tokio::time::timeout(std::time::Duration::from_secs(limit), crate::tts_edge::synthesize_to_pcm(text, &voice)).await {
+        Ok(Ok((samples, sr, boundaries))) => {
+            crate::tts_health::edge_note_ok();
+            let total_ms = samples.len() as u64 * 1000 / (sr as u64).max(1);
+            let words = boundaries_to_words(&boundaries, 0);
+            let envelope = compute_envelope(&samples, sr, ENVELOPE_FRAME_MS);
+            let caption = CaptionTrack { words, total_ms, estimated: false, envelope, frame_ms: ENVELOPE_FRAME_MS, envelope_start_ms: 0, system: false };
+            if !private {
+                persist_line_bg(text, &voice, &samples, sr, &caption);
+            }
+            cache_arc.lock().await.insert(text.to_string(), CachedAudio { samples, sample_rate: sr, caption });
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Global generation counter: incremented by `stop_tts` to signal the playback thread
 /// to stop the current audio immediately.
 static TTS_GENERATION: AtomicUsize = AtomicUsize::new(0);
@@ -551,6 +651,7 @@ fn stop_has_work(current: usize, last_stop: usize) -> bool {
 /// IPC: Stop any currently-playing TTS audio and immediately restore system volume.
 #[tauri::command]
 pub fn stop_tts() -> Result<(), String> {
+    duck(false);
     {
         let mut last = LAST_STOP_GENERATION.lock().unwrap_or_else(|e| e.into_inner());
         if stop_has_work(TTS_GENERATION.load(Ordering::SeqCst), *last) {
@@ -593,6 +694,9 @@ pub async fn speak_text(
     crate::directed::note_spoken(&text); // echo rejection for open-mic turns (Phase 8)
     let _live = LiveSpeech::begin();
 
+    duck(false);
+    crate::wakeword::sync_barge_in_no_wake(&app);
+    crate::wakeword::reset_barge_gate();
     meeting.set_tts_playing(true);
     let my_generation = TTS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     crate::speech_sync::register_intent(my_generation as u64, request_id.clone(), source_center, kind);
@@ -958,6 +1062,9 @@ pub async fn speak_cached(
     crate::directed::note_spoken(&text);
     let _live = LiveSpeech::begin();
 
+    duck(false);
+    crate::wakeword::sync_barge_in_no_wake(&app);
+    crate::wakeword::reset_barge_gate();
     meeting.set_tts_playing(true);
     let my_generation = TTS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     crate::speech_sync::register_intent(my_generation as u64, request_id, source_center, kind);
@@ -1122,6 +1229,7 @@ async fn play_audio(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     crate::boot::first_audio();
+    crate::boot::audio_started();
     // A lease taken before synthesis may have been ended (sleep, barge-in): re-assert the speech volume now.
     let _playback_volume = crate::volume::ensure_live_lease(read_tts_volume(&app));
     tokio::task::spawn_blocking(move || {
@@ -1129,6 +1237,7 @@ async fn play_audio(
             Ok((_stream, handle)) => {
                 match Sink::try_new(&handle) {
                     Ok(sink) => {
+                        crate::quiet::mute_sink(&sink);
                         if TTS_GENERATION.load(Ordering::SeqCst) > my_generation { return Ok(()); }
                         crate::speech_sync::prepare(my_generation as u64, caption.clone())?;
                         if TTS_GENERATION.load(Ordering::SeqCst) > my_generation { return Ok(()); }
@@ -1139,6 +1248,7 @@ async fn play_audio(
 
                         // Poll for stop request (barge-in)
                         while !sink.empty() {
+                            apply_duck(&sink);
                             crate::speech_sync::playing(my_generation as u64, sink.get_pos().as_millis() as u64);
                             crate::volume::heartbeat();
                             crate::keep_awake::heartbeat();
@@ -1517,11 +1627,13 @@ async fn play_audio_streamed(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     crate::boot::first_audio();
+    crate::boot::audio_started();
     let _playback_volume = crate::volume::ensure_live_lease(read_tts_volume(&app));
     tokio::task::spawn_blocking(move || {
         match OutputStream::try_default() {
             Ok((_stream, handle)) => match Sink::try_new(&handle) {
                 Ok(sink) => {
+                    crate::quiet::mute_sink(&sink);
                     let mut cumulative_ms: u64 = 0;
                     let mut completed_ms: u64 = 0;
                     let mut queued_ms = std::collections::VecDeque::<u64>::new();
@@ -1544,6 +1656,7 @@ async fn play_audio_streamed(
                         let msg = match rx.recv_timeout(std::time::Duration::from_millis(20)) {
                             Ok(m) => m,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                apply_duck(&sink);
                                 while queued_ms.len() > sink.len() {
                                     completed_ms += queued_ms.pop_front().unwrap_or(0);
                                 }
@@ -1587,6 +1700,7 @@ async fn play_audio_streamed(
                         }
                     }
                     while !sink.empty() {
+                        apply_duck(&sink);
                         while queued_ms.len() > sink.len() {
                             completed_ms += queued_ms.pop_front().unwrap_or(0);
                         }
@@ -1709,6 +1823,9 @@ where
     let emotions: Vec<crate::tts_edge::TtsEmotion> =
         lines.iter().map(|l| resolve_emotion(&app, l)).collect();
 
+    duck(false);
+    crate::wakeword::sync_barge_in_no_wake(&app);
+    crate::wakeword::reset_barge_gate();
     meeting.set_tts_playing(true);
     let my_generation = TTS_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     crate::speech_sync::register_intent(my_generation as u64, None, Some("screen_tour".into()), Some(crate::speech_sync::SpeechKind::Narration));
@@ -1803,6 +1920,7 @@ where
             Ok(s) => s,
             Err(e) => return NarrateOutcome::Unavailable(format!("audio sink: {e}")),
         };
+        crate::quiet::mute_sink(&sink);
         let mut tracker = NarrationTracker::new();
         let mut appended = 0usize;
         let mut cumulative_ms: u64 = 0;
@@ -1857,6 +1975,7 @@ where
                     }
                 }
             }
+            apply_duck(&sink);
             crate::volume::heartbeat();
             crate::keep_awake::heartbeat();
             for ev in tracker.update(appended, sink.len()) {
@@ -2122,6 +2241,15 @@ mod caption_tests {
         // 1000ms / 20ms per frame = 50 frames.
         assert_eq!(env.len(), 50);
     }
+
+    #[test]
+    fn test_duck_gain() {
+        assert_eq!(duck_gain(false, 1000, 5000), 1.0);
+        assert_eq!(duck_gain(true, 1000, 5000), 0.25);
+        assert_eq!(duck_gain(true, 4999, 5000), 0.25);
+        assert_eq!(duck_gain(true, 5000, 5000), 1.0);
+        assert_eq!(duck_gain(true, 6000, 5000), 1.0);
+    }
 }
 
 #[cfg(test)]
@@ -2253,5 +2381,44 @@ mod voice_continuity_tests {
         assert!(stop_has_work(7, usize::MAX), "first stop ever");
         assert!(!stop_has_work(8, 8), "the burst after a stop: the generation it made is still current");
         assert!(stop_has_work(9, 8), "a line began after the last stop, so a stop must cancel it");
+    }
+
+    /// A private line (the daily briefing) is kept in memory only: in `prepare_inner` the disk write is guarded by `!private`
+    /// and the disk lookup too, so nothing about a private line can reach `tts_cache_disk`.
+    #[test]
+    fn a_private_prepared_line_is_never_written_to_or_read_from_the_disk_cache() {
+        let src = include_str!("tts.rs");
+        let start = src.find("async fn prepare_inner").expect("prepare_inner exists");
+        let body = &src[start..start + src[start..].find("
+}
+").expect("end of prepare_inner")];
+        let persist = body.find("persist_line_bg(").expect("the public lines are persisted");
+        let guard = body[..persist].rfind("if !private").expect("the write is guarded");
+        assert!(persist - guard < 80, "the persist call sits directly under the `if !private` guard");
+        assert_eq!(body.matches("persist_line_bg(").count(), 1, "one write only, and it is the guarded one");
+        let lookup = body.find("disk_lookup(").expect("the public lines are looked up on disk");
+        assert!(body[..lookup].rfind("if !private").is_some_and(|g| lookup - g < 60), "the disk lookup is guarded too");
+        // and the public entry refuses what the disk cache refuses
+        assert!(src.contains("if !crate::tts_cache_disk::cacheable(text) {
+        return false;
+    }
+    prepare_inner(app, text, false)"));
+    }
+}
+
+/// Pure: should a "tts-ended" that arrived when `starts_at_end` utterances had started clear the speaking flag now,
+/// when `starts_now` have started? Not if a newer one began during the grace period.
+pub(crate) fn tts_end_applies(starts_at_end: u64, starts_now: u64) -> bool {
+    starts_now == starts_at_end
+}
+
+#[cfg(test)]
+mod tts_end_tests {
+    use super::tts_end_applies;
+
+    #[test]
+    fn an_end_followed_by_a_newer_start_is_ignored() {
+        assert!(tts_end_applies(4, 4), "no new utterance: the end clears the flag");
+        assert!(!tts_end_applies(4, 5), "a new utterance started in the grace period: the old end must not clear it");
     }
 }

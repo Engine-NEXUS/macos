@@ -8,6 +8,13 @@
   "frontend/src/stage/notify-expand.css": [
     ".nx-expand"
   ],
+  "frontend/src/notify-toast/notify-toast.css": [
+    ".nt-card"
+  ],
+  "frontend/src/agent-island/agent-island.css": [
+    ".ai-pill",
+    ".ai-panel"
+  ],
   "frontend/src/sidebar/stack.css": [
     ".stack-view",
     ".stack-card",
@@ -40,6 +47,7 @@
     ".settings-container"
   ],
   "frontend/src/settings-sidebar/hub/hub.css": [
+    ".hx",
     ".hx-card"
   ],
   "frontend/src/pr-list/pr-list.css": [
@@ -47,5 +55,11 @@
   ],
   "frontend/src/companion-hud/companion-hud.css": [
     ".hud"
+  ],
+  "frontend/src/setup/setup.css": [
+    ".setup-root"
+  ],
+  "frontend/src/sidebar/stack-v2.css": [
+    ".stack-view"
   ]
 }

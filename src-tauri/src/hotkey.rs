@@ -33,13 +33,21 @@ pub(crate) enum Role {
     Settings,
     /// Destroy and disable the fullscreen stage (escape hatch for a wedged renderer).
     KillStage,
+    /// Send the sidebar behind every window.
+    SidebarBack,
+    /// Bring the sidebar back in front.
+    SidebarFront,
 }
 
-/// Windows chords. `CommandOrControl` resolves to Ctrl on Windows. Unchanged from before the macOS port.
+/// Windows chords. `CommandOrControl` resolves to Ctrl on Windows.
 const HOTKEYS_WINDOWS: &[(&str, Role)] = &[
     ("CommandOrControl+Space", Role::Call),
     ("CommandOrControl+Shift+S", Role::Settings),
     ("CommandOrControl+Alt+X", Role::KillStage),
+    // Sidebar depth, from any window: the sidebar cannot hear the plain arrow keys while another window has focus
+    // (or while it is behind everything), so these work without focusing it.
+    ("CommandOrControl+Alt+Down", Role::SidebarBack),
+    ("CommandOrControl+Alt+Up", Role::SidebarFront),
 ];
 
 /// macOS chords: the literal Control key, never Cmd (Cmd+Space is Spotlight).
@@ -47,6 +55,8 @@ const HOTKEYS_MACOS: &[(&str, Role)] = &[
     ("Control+Space", Role::Call),
     ("Control+Shift+S", Role::Settings),
     ("Control+Alt+X", Role::KillStage),
+    ("Control+Alt+Down", Role::SidebarBack),
+    ("Control+Alt+Up", Role::SidebarFront),
 ];
 
 /// The chords registered on this OS. Both tables are referenced on every OS so neither is dead code.
@@ -80,6 +90,8 @@ pub(crate) struct AgentState {
 pub(crate) enum Press {
     OpenSettings,
     KillStage,
+    /// Sidebar behind every window (`true`) or back in front (`false`).
+    SidebarDepth { back: bool },
     Cancel { abort_ghost: bool },
     Call,
 }
@@ -89,6 +101,8 @@ pub(crate) fn decide(hotkey: &str, state: AgentState) -> Press {
     match role_of(hotkey) {
         Role::Settings => Press::OpenSettings,
         Role::KillStage => Press::KillStage,
+        Role::SidebarBack => Press::SidebarDepth { back: true },
+        Role::SidebarFront => Press::SidebarDepth { back: false },
         Role::Call => {
             if state.capturing || state.speaking || state.has_request || state.ghost {
                 Press::Cancel {
@@ -120,7 +134,8 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
                         .try_state::<std::sync::Arc<crate::meeting_detect::MeetingState>>()
                         .map(|ms| ms.tts_playing.load(std::sync::atomic::Ordering::Relaxed))
                         .unwrap_or(false),
-                    has_request: crate::orchestrator::has_active_request(),
+                    // A heard turn still being transcribed counts as "thinking": no request exists yet.
+                    has_request: crate::orchestrator::has_active_request() || crate::turn_pending::is_pending(),
                     ghost: crate::ghost::session_active(),
                 };
 
@@ -132,6 +147,10 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
                         tauri::async_runtime::spawn(async move {
                             let _ = crate::commands::show_settings_sidebar(app_clone).await;
                         });
+                    }
+                    Press::SidebarDepth { back } => {
+                        tracing::info!("hotkey ({}) → sidebar {}", hk, if back { "behind every window" } else { "to the front" });
+                        crate::commands::apply_sidebar_depth(&handle, back);
                     }
                     Press::KillStage => {
                         // kill-switch chord (Ctrl+Alt+X / Control+Alt+X) → stage kill-switch: destroy + disable the
@@ -160,6 +179,8 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 
                         // 2. Cancel in-flight orchestrator requests
                         crate::orchestrator::cancel_active();
+                        // ... and the turn that is still on its way from speech-to-text, if any
+                        crate::turn_pending::cancel();
 
                         // 3. Abort STT capture
                         crate::wakeword_oww::abort_stt_capture();
@@ -302,18 +323,21 @@ mod tests {
                     .unwrap_or_else(|e| panic!("failed to parse hotkey '{hk}': {e}"));
                 parsed.push(sc);
             }
-            assert_eq!(parsed.len(), 3);
-            assert_ne!(parsed[0], parsed[1]);
-            assert_ne!(parsed[0], parsed[2]);
-            assert_ne!(parsed[1], parsed[2]);
+            assert_eq!(parsed.len(), table.len());
+            for i in 0..parsed.len() {
+                for j in (i + 1)..parsed.len() {
+                    assert_ne!(parsed[i], parsed[j], "{} and {} must be different chords", table[i].0, table[j].0);
+                }
+            }
         }
     }
 
     #[test]
     fn each_os_table_has_each_role_exactly_once() {
+        let roles = [Role::Call, Role::Settings, Role::KillStage, Role::SidebarBack, Role::SidebarFront];
         for table in [HOTKEYS_WINDOWS, HOTKEYS_MACOS] {
-            assert_eq!(table.len(), 3);
-            for role in [Role::Call, Role::Settings, Role::KillStage] {
+            assert_eq!(table.len(), roles.len());
+            for role in roles {
                 assert_eq!(table.iter().filter(|(_, r)| *r == role).count(), 1, "{role:?}");
             }
         }
@@ -327,6 +351,8 @@ mod tests {
                 ("CommandOrControl+Space", Role::Call),
                 ("CommandOrControl+Shift+S", Role::Settings),
                 ("CommandOrControl+Alt+X", Role::KillStage),
+                ("CommandOrControl+Alt+Down", Role::SidebarBack),
+                ("CommandOrControl+Alt+Up", Role::SidebarFront),
             ]
         );
     }
@@ -340,6 +366,8 @@ mod tests {
                 ("Control+Space", Role::Call),
                 ("Control+Shift+S", Role::Settings),
                 ("Control+Alt+X", Role::KillStage),
+                ("Control+Alt+Down", Role::SidebarBack),
+                ("Control+Alt+Up", Role::SidebarFront),
             ]
         );
         // Cmd+Space is Spotlight and Cmd+Shift+S is Save As: no macOS chord may resolve to Cmd.
@@ -374,6 +402,18 @@ mod tests {
             assert_eq!(active_hotkeys(), HOTKEYS_MACOS);
         } else {
             assert_eq!(active_hotkeys(), HOTKEYS_WINDOWS);
+        }
+    }
+
+    #[test]
+    fn depth_chords_move_the_sidebar_without_touching_the_agent() {
+        let idle = AgentState { capturing: false, speaking: false, has_request: false, ghost: false };
+        let busy = AgentState { capturing: true, speaking: true, has_request: true, ghost: true };
+        for st in [idle, busy] {
+            for (down, up) in [("CommandOrControl+Alt+Down", "CommandOrControl+Alt+Up"), ("Control+Alt+Down", "Control+Alt+Up")] {
+                assert_eq!(decide(down, st), Press::SidebarDepth { back: true });
+                assert_eq!(decide(up, st), Press::SidebarDepth { back: false });
+            }
         }
     }
 }

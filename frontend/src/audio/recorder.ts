@@ -442,13 +442,7 @@ export async function startRecording(stream: MediaStream): Promise<void> {
 
   floatBuffer = []; // reset buffer for new turn
 
-  // Live caption (plan Phase 4): open the live-partial-transcript stream
-  // for this turn, bracketing the same window as the batch capture below.
-  // Fire-and-forget — a connection failure just leaves the live caption
-  // silent for this turn; the batch path never waits on this.
-  void import("@tauri-apps/api/core")
-    .then(({ invoke }) => invoke("stt_stream_start"))
-    .catch(() => {});
+  // Live captions are fed by the native microphone capture in Rust (stt_stream.rs); nothing is streamed from here.
 
   // Use native sample rate — don't force 16kHz. This avoids resampling issues
   // in WebView2's audio pipeline. We downsample to 16kHz after recording.
@@ -476,15 +470,6 @@ export async function startRecording(stream: MediaStream): Promise<void> {
     if (frameCount === 1) {
       console.log(`[NEXUS] first audio frame received (${input.length} samples @ ${nativeSampleRate}Hz)`);
     }
-    // Live caption (plan Phase 4) — a SECOND, non-blocking push of this
-    // same chunk to the live-partial-transcript stream. Purely additive:
-    // never touches floatBuffer (the batch path above is untouched), and
-    // any failure here (stream not started, server unreachable) is
-    // swallowed — the live caption just silently stays empty.
-    const livePcm = downsampleAndConvert(new Float32Array(input), nativeSampleRate, 16000);
-    void import("@tauri-apps/api/core")
-      .then(({ invoke }) => invoke("stt_stream_push_chunk", { samples: Array.from(livePcm) }))
-      .catch(() => {});
   };
 
   // CRITICAL: Connect source → node → destination DIRECTLY.
@@ -499,11 +484,6 @@ export async function startRecording(stream: MediaStream): Promise<void> {
 }
 
 export async function stopRecording(): Promise<void> {
-  // Live caption (plan Phase 4): close the live-partial-transcript stream.
-  // Fire-and-forget, same tolerance as the start() call above.
-  void import("@tauri-apps/api/core")
-    .then(({ invoke }) => invoke("stt_stream_stop"))
-    .catch(() => {});
   if (scriptNode) {
     scriptNode.disconnect();
     scriptNode.onaudioprocess = null;
@@ -657,6 +637,30 @@ export function nextMissAction(misses: number): "relisten" | "nag" {
   return misses <= 1 ? "relisten" : "nag";
 }
 
+export type FollowUpAction = "none" | "quiet_close_silence" | "quiet_close_rejected" | "accept";
+
+/** Pure decision helper for follow-up window transcript / directed gate outcomes. */
+export function followUpTurnAction(opts: {
+  isFollowUpOpen: boolean;
+  hasTranscript: boolean;
+  gateAccepted?: boolean;
+}): FollowUpAction {
+  if (!opts.isFollowUpOpen) return "none";
+  if (!opts.hasTranscript) return "quiet_close_silence";
+  if (opts.gateAccepted === false) return "quiet_close_rejected";
+  if (opts.gateAccepted === true) return "accept";
+  return "none";
+}
+
+/**
+ * A cancel or a fresh call by the user (hotkey, wake word, tray) starts a new attempt: an earlier silent miss
+ * must not make the next silent press answer "I didn't hear you" straight away.
+ * Not called by the silent auto-relisten, which is the same attempt continuing.
+ */
+export function resetMissStreak(): void {
+  missStreak = 0;
+}
+
 /** Test hook: read/reset the streak without touching turn flow. */
 export function __testMissStreak(): number {
   return missStreak;
@@ -728,6 +732,26 @@ export async function processTranscript(
     return;
   }
   if (!transcript) {
+    const { isFollowUpOpen, markFollowUpClosed, followUpTimeLeft, shouldRearmFollowUp } = await import("../net/followUp");
+    if (isFollowUpOpen()) {
+      // A burst of noise (or the tail of our own voice) ends a capture with no words. The question is still
+      // waiting for an answer, so keep listening for what is left of the window instead of closing it.
+      const left = followUpTimeLeft();
+      if (shouldRearmFollowUp(left)) {
+        console.log(`[TURN] followup: empty capture, still listening (${Math.round(left)} ms left)`);
+        // turn-end:keep-raw reset FIRST so the re-arm is not read as a second-press cancel
+        useAssistant.getState().reset();
+        const { triggerFollowupListen } = await import("../stage/orbRuntime");
+        triggerFollowupListen(true, left);
+        return;
+      }
+      markFollowUpClosed();
+      console.log("[TURN] followup closed reason=silence");
+      hideOrbIfIdle();
+      // turn-end:keep-raw follow-up window silent close
+      useAssistant.getState().reset();
+      return;
+    }
     // Ghost hot-mic: silence during an open ghost session must NOT nag.
     // Ghost turns re-listen quietly, up to GHOST_SILENT_CAP consecutive
     // empties, then park with ONE nag.
@@ -790,16 +814,26 @@ export async function processTranscript(
     return;
   }
 
-  // Phase 8 — directed-speech gate. Only in a live ghost session (open mic): speech that is not
-  // addressed to NEXUS (TV, side talk, our own TTS echo, STT hallucination loops) must not reach the
-  // command pipeline or the cloud LLM. Explicit turns (wake / hotkey / confirm window) are always
-  // accepted by the Rust side; the gate fails open if it is unavailable.
-  if (useAssistant.getState().ghostActive) {
+  // Phase 8 — directed-speech gate. Only in a live ghost session (open mic) or follow-up window:
+  // speech that is not addressed to NEXUS (TV, side talk, our own TTS echo, STT hallucination loops)
+  // must not reach the command pipeline or the cloud LLM. Explicit turns (wake / hotkey / confirm window)
+  // are always accepted by the Rust side; the gate fails open if it is unavailable.
+  const { isFollowUpOpen, markFollowUpClosed } = await import("../net/followUp");
+  const followUpActive = isFollowUpOpen();
+  if (useAssistant.getState().ghostActive || followUpActive) {
     const { askDirectedGate, gateAction } = await import("../net/directedGate");
     const { recordIgnoredTurn, resetIgnoredTurns, markGhostParked, GHOST_IGNORED_CAP } =
       await import("../net/ghostHotMic");
     const verdict = await askDirectedGate(applyLearnedCorrections(correctSttTranscript(transcript)));
     if (!verdict.accept) {
+      if (followUpActive) {
+        markFollowUpClosed();
+        console.log("[TURN] followup closed reason=rejected");
+        hideOrbIfIdle();
+        // turn-end:keep-raw follow-up window rejected by directed gate
+        useAssistant.getState().reset();
+        return;
+      }
       // Ignored speech (TV, side talk, echo) has its OWN streak, windowed in time:
       // it used to share the silent-capture counter, so three sentences from the TV
       // parked the mic with no word and the next real command went nowhere.
@@ -831,6 +865,10 @@ export async function processTranscript(
           });
       }
       return;
+    }
+    if (followUpActive) {
+      markFollowUpClosed();
+      console.log("[TURN] followup closed reason=accepted");
     }
   }
 
@@ -928,7 +966,7 @@ export async function processTranscript(
   // Special case: open architecture mapper window directly
   if (intent.action === "open_architect") {
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await new Promise((resolve) => setTimeout(resolve, 400));
     if (!useAssistant.getState().ghostActive) {
       hideOrbIfIdle();
       useAssistant.getState().setLoadingVisible(true);
@@ -946,7 +984,7 @@ export async function processTranscript(
         useAssistant.getState().addAssistantMessage("No repository found, sir. Open a repo in your browser or GitHub Desktop.");
         void speak("No repository found sir. Open a repo in your browser or GitHub Desktop.");
         await waitForTtsIdle();
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await new Promise((resolve) => setTimeout(resolve, 300));
         if (!useAssistant.getState().ghostActive) {
           hideOrbIfIdle();
         }
@@ -966,7 +1004,7 @@ export async function processTranscript(
   // Special case: open settings sidebar (command center)
   if (intent.action === "open_settings") {
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -987,7 +1025,7 @@ export async function processTranscript(
     useAssistant.getState().addAssistantMessage(prompt);
     void speak(prompt.replace(/,/g, ""));
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     return;
@@ -1000,7 +1038,7 @@ export async function processTranscript(
     useAssistant.getState().addAssistantMessage(reply);
     void speak(reply.replace(/,/g, ""));
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     return;
@@ -1031,7 +1069,7 @@ export async function processTranscript(
         void speak("Couldn't do that sir.");
       }
       await waitForTtsIdle();
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      await new Promise((resolve) => setTimeout(resolve, 300));
       hideOrbIfIdle();
       setTimeout(() => { void endTurn(); }, 550);
     }
@@ -1059,7 +1097,7 @@ export async function processTranscript(
       void speak("Couldn't do that sir.");
     }
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     return;
@@ -1255,7 +1293,7 @@ export async function finishCapture(): Promise<void> {
     // but our TTS is played via Rust (edge-tts → rodio), so we also add
     // a fixed delay matching the "On it sir" audio duration (~1.2s).
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await new Promise((resolve) => setTimeout(resolve, 400));
 
     if (!useAssistant.getState().ghostActive) {
       hideOrbIfIdle();
@@ -1279,7 +1317,7 @@ export async function finishCapture(): Promise<void> {
         useAssistant.getState().addAssistantMessage("No repository found, sir. Open a repo in your browser or GitHub Desktop.");
         void speak("No repository found sir. Open a repo in your browser or GitHub Desktop.");
         await waitForTtsIdle();
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await new Promise((resolve) => setTimeout(resolve, 300));
         if (!useAssistant.getState().ghostActive) {
           hideOrbIfIdle();
         }
@@ -1304,7 +1342,7 @@ export async function finishCapture(): Promise<void> {
   // Special case: open settings sidebar (command center)
   if (intent.action === "open_settings") {
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -1326,7 +1364,7 @@ export async function finishCapture(): Promise<void> {
     useAssistant.getState().addAssistantMessage(prompt);
     void speak(prompt.replace(/,/g, ""));
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;
@@ -1345,7 +1383,7 @@ export async function finishCapture(): Promise<void> {
     void speak(reply.replace(/,/g, ""));
 
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;
@@ -1372,7 +1410,7 @@ export async function finishCapture(): Promise<void> {
     }
 
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;
@@ -1440,7 +1478,7 @@ export async function finishCapture(): Promise<void> {
 
 /** Called on error / cancel: stop everything and close the session.
  *  If finishCapture is in progress, don't clear the buffer — let it finish. */
-export async function abortCapture(): Promise<void> {
+export async function abortCapture(forCapture = false): Promise<void> {
   // If finishCapture is mid-flight, don't interfere — it has already copied
   // the buffer synchronously and is processing it. Just stop the recording.
   if (captureInProgress) {
@@ -1454,7 +1492,7 @@ export async function abortCapture(): Promise<void> {
   // (worker_url, user_id, device_id) stored in Rust. Closing it on every
   // barge-in causes "no session open" errors on subsequent orchestrator
   // calls. The session should persist for the app lifetime.
-  void cancelOrchestrator();
+  await cancelOrchestrator(forCapture);
   releaseMicStream();
   // turn-end:keep-raw (explicit user cancel/barge-in must stay cancelled)
   useAssistant.getState().reset();
@@ -1627,7 +1665,7 @@ async function _finishCaptureFromVadInner(
     // but our TTS is played via Rust (edge-tts → rodio), so we also add
     // a fixed delay matching the "On it sir" audio duration (~1.2s).
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await new Promise((resolve) => setTimeout(resolve, 400));
 
     if (!useAssistant.getState().ghostActive) {
       hideOrbIfIdle();
@@ -1651,7 +1689,7 @@ async function _finishCaptureFromVadInner(
         useAssistant.getState().addAssistantMessage("No repository found, sir. Open a repo in your browser or GitHub Desktop.");
         void speak("No repository found sir. Open a repo in your browser or GitHub Desktop.");
         await waitForTtsIdle();
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await new Promise((resolve) => setTimeout(resolve, 300));
         if (!useAssistant.getState().ghostActive) {
           hideOrbIfIdle();
         }
@@ -1682,7 +1720,7 @@ async function _finishCaptureFromVadInner(
     useAssistant.getState().addAssistantMessage(prompt);
     void speak(prompt.replace(/,/g, ""));
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;
@@ -1701,7 +1739,7 @@ async function _finishCaptureFromVadInner(
     void speak(reply.replace(/,/g, ""));
 
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;
@@ -1728,7 +1766,7 @@ async function _finishCaptureFromVadInner(
     }
 
     await waitForTtsIdle();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     hideOrbIfIdle();
     setTimeout(() => { void endTurn(); }, 550);
     captureInProgress = false;

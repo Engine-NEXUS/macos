@@ -42,6 +42,9 @@ jobs:
       - name: Repo hygiene gate (no tracked secrets, databases, logs, key files)
         run: node ../scripts/check-repo-hygiene.mjs
 
+      - name: Logo files gate
+        run: node ../scripts/check-activity-icons.mjs && node ../scripts/gen-icon-tiles.mjs --check
+
       # Every text/surface pair of the design tokens, dark and light, against WCAG 2.2 AA.
       - name: Theme contrast gate
         run: node ../scripts/check-theme-contrast.mjs
@@ -54,6 +57,32 @@ jobs:
       # the one-sided leftovers are frozen in scripts/baselines/ and may only shrink.
       - name: IPC + event contract gate
         run: node ../scripts/check-ipc-contract.mjs
+
+      # Panel windows must stay solid; a new window surface class has to be listed in window-opacity-registry.json.
+      - name: Window opacity gate
+        run: node ../scripts/check-window-opacity.mjs
+
+      # Installer pipeline gates (plan 194): one version in three files, only allow-listed installer downloads.
+      - name: Installer gates (version sync, download pins) + their tests
+        run: |
+          node ../scripts/sync-version.mjs --check
+          node ../scripts/check-installer-pins.mjs
+          node --test ../scripts/sync-version.test.mjs ../scripts/check-installer-pins.test.mjs
+
+      # The feature work cards are generated from scorecard-data.json; a hand edit or a stale card fails.
+      - name: Work-card drift gate
+        run: node ../scripts/make-work-cards.mjs --check
+
+      # Every boolean in NexusSettings is a row on the Features page (or listed as internal, with a reason).
+      - name: Features page registry
+        run: node ../scripts/check-feature-registry.mjs
+
+      - name: Feature readiness drift
+        run: node ../scripts/gen-feature-readiness.mjs --check
+
+      # The logon greeting is drawn natively from frames of the real dotted orb; a change to the orb engine must be re-baked.
+      - name: Early orb frames up to date
+        run: node ../scripts/bake-early-orb.mjs --check
 
   worker-check:
     runs-on: ubuntu-latest
@@ -104,6 +133,188 @@ jobs:
           python -m unittest scripts/test_wake_label_audit.py
           python -m unittest scripts/test_wake_data_fetch.py
           python -m unittest scripts/test_wake_data_synth.py
+
+  windows-installer:
+    runs-on: windows-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.93.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install LLVM
+        run: choco install llvm -y
+
+      - name: Set LIBCLANG_PATH
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Install frontend deps
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run Rust tests on Windows
+        working-directory: src-tauri
+        run: |
+          cargo test --lib -- --test-threads=1
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      # Same recipe as release.yml (scripts/build.ps1, family build) so a broken installer template is
+      # found on main, before a release tag.
+      - name: Build Windows installer (.exe + .msi), same recipe as release.yml
+        shell: pwsh
+        env:
+          NEXUS_SERVER_URL: https://nexus-worker.chitkullakshya.workers.dev
+        run: pwsh ./scripts/build.ps1 -Bundles "nsis,msi"
+
+      - name: Verify installers were created
+        run: |
+          Get-ChildItem src-tauri\target-personal\release\bundle\nsis\*.exe -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "NSIS: $($_.Name) — $([math]::Round($_.Length/1MB,1)) MB" }
+          Get-ChildItem src-tauri\target-personal\release\bundle\msi\*.msi -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "MSI: $($_.Name) — $([math]::Round($_.Length/1MB,1)) MB" }
+
+      # Silent install, checks and uninstall on the runner (plan 194, P4). Informational (continue-on-error)
+      # until it has passed once on a real runner; then remove that line so a regression fails the build.
+      - name: Installer smoke test (silent install and uninstall)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $i = Get-ChildItem src-tauri\target-personal\release\bundle\nsis\*.exe | Select-Object -First 1
+          powershell -ExecutionPolicy Bypass -File scripts\installer-smoke.ps1 -Installer $i.FullName -ReportPath installer-smoke-report.json
+          exit $LASTEXITCODE
+
+      - name: Upload installer smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-report
+          path: installer-smoke-report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Windows NSIS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-windows-exe
+          path: src-tauri/target-personal/release/bundle/nsis/*.exe
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload Windows MSI installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-windows-msi
+          path: src-tauri/target-personal/release/bundle/msi/*.msi
+          if-no-files-found: warn
+          retention-days: 7
+
+  rust-check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.93.1
+
+      - name: Install LLVM
+        run: choco install llvm -y
+
+      - name: Set LIBCLANG_PATH
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # tauri::generate_context! with the custom-protocol feature embeds frontend/dist at compile time
+      # and panics if the folder is missing. The frontend is built by frontend-check; this job only
+      # needs the folder to exist to type-check and test the Rust side.
+      - name: Placeholder frontend/dist (embedded-assets build needs the folder)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force frontend/dist | Out-Null
+          Set-Content frontend/dist/index.html "<!doctype html><title>ci</title>"
+
+      - name: Cargo check (default)
+        working-directory: src-tauri
+        run: cargo check
+
+      - name: Cargo check (mock-wake)
+        working-directory: src-tauri
+        run: cargo check --features mock-wake
+
+      # The shipped binary is built with these features (nexus build); they were
+      # never compiled in CI before, so breakage there was only found locally.
+      - name: Cargo check (shipped features, ALL targets incl. tests, examples, dev_tools)
+        working-directory: src-tauri
+        run: cargo check --all-targets --features custom-protocol,admin-brain
+
+      # The public installer is the FAMILY build (no admin-brain); it must compile and type-check on its own.
+      - name: Cargo check (family build features)
+        working-directory: src-tauri
+        run: cargo check --lib --features custom-protocol
+
+      # rustc --force-warn dead_code sees through #[allow(dead_code)]; lib.rs only
+      # publishes the modules in scripts/baselines/external-api.txt so unused pub
+      # items are visible. New dead code fails; the baseline may only shrink.
+      - name: Dead-code ratchet
+        run: node scripts/dead-code-audit.mjs
+
+      # --tests = lib unit tests + everything in src-tauri/tests (the 50-command
+      # voice fixture, offline commands, user commands). Previously only --lib ran.
+      - name: Cargo test (lib + integration tests)
+        working-directory: src-tauri
+        run: cargo test --tests --features custom-protocol,admin-brain -- --test-threads=1
+
+  python-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NLU server deps
+        working-directory: server/nlu
+        run: pip install -r requirements.txt
+
+      - name: Check NLU server parses
+        working-directory: server
+        run: python -c "import ast; ast.parse(open('nlu_server.py').read()); print('NLU server parses OK')"
+
+      - name: Check STT server parses
+        working-directory: server
+        run: python -c "import ast; ast.parse(open('stt_server.py').read()); print('STT server parses OK')"
+
+      - name: Check NLU train script parses
+        working-directory: server/nlu
+        run: python -c "import ast; ast.parse(open('train.py').read()); print('train.py parses OK')"
+
+      - name: Check sidecar modules parse
+        working-directory: server/sidecar
+        run: |
+          python -c "import ast; [ast.parse(open(f).read()) for f in ['sidecar.py','tts.py','oauth.py','db.py','n8n_client.py']]; print('All sidecar modules parse OK')"
+
+      - name: Validate n8n blueprints
+        working-directory: server/n8n
+        run: |
+          python -c "import json; [json.load(open(f)) for f in ['master_supervisor.blueprint.json','email_summarize.blueprint.json','github_pr_check.blueprint.json','calendar_peek.blueprint.json','general_chat.blueprint.json']]; print('All blueprints are valid JSON')"
+
+      - name: Validate NLU Data Foundation
+        run: python server/nlu/data_foundation.py validate
+
+      - name: Agent + memory unit tests
+        working-directory: server
+        run: |
+          pip install pytest -r agent/requirements.txt
+          python -m pytest agent/tests memory/tests -q
 
   rust-check-macos:
     runs-on: macos-latest
@@ -156,46 +367,3 @@ jobs:
             grep -E "^test .* \.\.\. FAILED$" "$LOG" | sed 's/^test \(.*\) \.\.\. FAILED$/- \1/' || echo "- none"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  python-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install NLU server deps
-        working-directory: server/nlu
-        run: pip install -r requirements.txt
-
-      - name: Check NLU server parses
-        working-directory: server
-        run: python -c "import ast; ast.parse(open('nlu_server.py').read()); print('NLU server parses OK')"
-
-      - name: Check STT server parses
-        working-directory: server
-        run: python -c "import ast; ast.parse(open('stt_server.py').read()); print('STT server parses OK')"
-
-      - name: Check NLU train script parses
-        working-directory: server/nlu
-        run: python -c "import ast; ast.parse(open('train.py').read()); print('train.py parses OK')"
-
-      - name: Check sidecar modules parse
-        working-directory: server/sidecar
-        run: |
-          python -c "import ast; [ast.parse(open(f).read()) for f in ['sidecar.py','tts.py','oauth.py','db.py','n8n_client.py']]; print('All sidecar modules parse OK')"
-
-      - name: Validate n8n blueprints
-        working-directory: server/n8n
-        run: |
-          python -c "import json; [json.load(open(f)) for f in ['master_supervisor.blueprint.json','email_summarize.blueprint.json','github_pr_check.blueprint.json','calendar_peek.blueprint.json','general_chat.blueprint.json']]; print('All blueprints are valid JSON')"
-
-      - name: Validate NLU Data Foundation
-        run: python server/nlu/data_foundation.py validate
-
-      - name: Agent + memory unit tests
-        working-directory: server
-        run: |
-          pip install pytest -r agent/requirements.txt
-          python -m pytest agent/tests memory/tests -q

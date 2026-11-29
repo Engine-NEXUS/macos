@@ -74,6 +74,10 @@ pub struct MailItem {
     pub deadline: Option<String>,
     /// Inbox-triage category ("exam", "database", …) for mail the watcher filed.
     pub category: Option<String>,
+    /// The stored one-sentence explanation of the mail (what it is, what it asks, by when). Spoken instead of the subject.
+    pub explain: Option<String>,
+    /// Stable identity for "already told" ("mail:<gmail id>", or a watched thread at its current state). `None` = always new.
+    pub key: Option<String>,
 }
 
 /// What was open when the PC last went off and can be reopened ("shall I reopen it?").
@@ -101,6 +105,8 @@ pub struct Input {
     pub events: Vec<AgendaItem>,
     /// The previous session, when there is something to reopen.
     pub session: Option<SessionOffer>,
+    /// The reopen question chosen for today (varied wording, see `phrase_bank`); `None` falls back to the fixed rotation.
+    pub reopen_question: Option<String>,
     /// Connection problems worth mentioning (new or changed only).
     pub health_spoken: Option<String>,
     /// Card section listing every current connection problem.
@@ -325,6 +331,7 @@ pub fn scrub_mail(items: Vec<MailItem>, names: &SelfNames) -> Vec<MailItem> {
                 m.subject = short;
                 m.deadline = None;
                 m.category = None;
+                m.explain = None;
             } else if names.is_self(&m.sender) {
                 m.sender.clear();
             }
@@ -339,25 +346,24 @@ fn is_short_ci(subject: &str) -> bool {
 
 pub fn mail_line(m: &MailItem) -> String {
     let who = clip(&m.sender, 40);
-    let subj = clip(&m.subject, 60);
-    if who.trim().is_empty() {
-        if is_short_ci(&m.subject) {
-            return subj;
-        }
-        if let Some(cat) = m.category.as_deref().and_then(Category::from_str) {
-            return format!("{}: “{subj}”", cat.phrase());
-        }
-        return match m.deadline.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-            Some(d) => format!("an email about “{subj}”, deadline {d}"),
-            None => format!("an email about “{subj}”"),
-        };
+    // CI failures keep their short live wording.
+    if who.trim().is_empty() && is_short_ci(&m.subject) {
+        return clip(&m.subject, 60);
     }
-    if let Some(cat) = m.category.as_deref().and_then(Category::from_str) {
-        return format!("{} from {who}: “{subj}”", cat.phrase());
+    // The stored explanation says what the mail is, what it asks and by when, in our own words.
+    if let Some(e) = m.explain.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        return e.trim_end_matches('.').to_string();
     }
-    match m.deadline.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        Some(d) => format!("{who} emailed about “{subj}”, deadline {d}"),
-        None => format!("{who} emailed about “{subj}”"),
+    // Older records and watched threads have no explanation: say who and what kind, never the subject.
+    let deadline = m.deadline.as_deref().map(str::trim).filter(|d| !d.is_empty());
+    let kind = m.category.as_deref().and_then(Category::from_str).map(|c| c.phrase());
+    match (who.trim().is_empty(), kind, deadline) {
+        (true, Some(k), _) => k.to_string(),
+        (true, None, Some(d)) => format!("an email with a deadline of {d}"),
+        (true, None, None) => "an email I could not sum up".to_string(),
+        (false, Some(k), _) => format!("{k} from {who}"),
+        (false, None, Some(d)) => format!("{who} emailed you, with a deadline of {d}"),
+        (false, None, None) => format!("{who} emailed you"),
     }
 }
 
@@ -432,9 +438,14 @@ pub fn build(input: &Input) -> Option<Briefing> {
         if input.overnight.is_some() {
             spoken.push_str("Do you want me to open the other apps you were using too?");
         } else {
-            let day = day_phrase(input.now, s.left_at);
-            let variant = (input.now.max(0) as u64) / 86_400;
-            spoken.push_str(&reopen_question(&day, variant));
+            match &input.reopen_question {
+                Some(q) => spoken.push_str(q),
+                None => {
+                    let day = day_phrase(input.now, s.left_at);
+                    let variant = (input.now.max(0) as u64) / 86_400;
+                    spoken.push_str(&reopen_question(&day, variant));
+                }
+            }
         }
     }
 
@@ -522,26 +533,125 @@ pub fn snapshot_at_boot(app_data_dir: &std::path::Path) {
 /// Important mail the inbox watcher filed in the last 3 days (Medium and up),
 /// most urgent first, at most 5.
 pub fn important_mail(dir: &std::path::Path, now_secs: i64) -> Vec<MailItem> {
-    let mut rows: Vec<StoredMail> = super::with_store(dir, |s| {
+    important_mail_with(dir, now_secs, &SelfNames::load(dir))
+}
+
+/// `important_mail` with the owner's names given (mail sent from one of their own addresses is never listed).
+pub fn important_mail_with(dir: &std::path::Path, now_secs: i64, names: &SelfNames) -> Vec<MailItem> {
+    let mut rows: Vec<(String, StoredMail)> = super::with_store(dir, |s| {
         s.recent(Tier::Mail, 60)
             .into_iter()
-            .filter_map(|h| serde_json::from_str::<StoredMail>(&h.value).ok())
+            .filter_map(|h| serde_json::from_str::<StoredMail>(&h.value).ok().map(|m| (h.key, m)))
             .collect()
     })
     .unwrap_or_default();
-    rows.retain(|m| {
+    rows.retain(|(_, m)| {
         now_secs - m.ts_ms / 1000 <= 3 * 24 * 3600
             && mailtriage::urgency_rank(mailtriage::urgency_from(&m.urgency)) >= mailtriage::urgency_rank(crate::google::types::AlertUrgency::Medium)
+            && !mailtriage::is_self_sent(&m.email, &m.account, names)
     });
-    rows.sort_by(|a, b| {
+    rows.sort_by(|(_, a), (_, b)| {
         mailtriage::urgency_rank(mailtriage::urgency_from(&b.urgency))
             .cmp(&mailtriage::urgency_rank(mailtriage::urgency_from(&a.urgency)))
             .then(b.ts_ms.cmp(&a.ts_ms))
     });
     rows.into_iter()
         .take(5)
-        .map(|m| MailItem { sender: m.sender, subject: m.subject, deadline: None, category: Some(m.category) })
+        .map(|(key, m)| MailItem {
+            sender: m.sender,
+            subject: m.subject,
+            deadline: None,
+            category: Some(m.category),
+            explain: Some(m.explain).filter(|e| !e.trim().is_empty()),
+            key: Some(key),
+        })
         .collect()
+}
+
+// ─── "Already told" ─────────────────────────────────────────────────
+
+/// Store meta key holding the mail the owner has already been told about (key -> unix seconds).
+const TOLD_META: &str = "briefing_told_mail";
+/// A told entry is forgotten after this long (a watched thread unchanged for a month may be mentioned once more).
+const TOLD_KEEP_SECS: i64 = 30 * 24 * 3600;
+/// At most this many told entries are kept (oldest dropped).
+const TOLD_MAX: usize = 400;
+
+/// The identity of a watched thread at its current state: a new reply or a moved deadline makes it new again.
+pub fn watch_key(w: &crate::google::types::ThreadWatchTarget) -> String {
+    format!("watch:{}:{}:{}", w.watch_id, w.message_count, w.initial_deadline_raw.as_deref().unwrap_or("").trim())
+}
+
+/// Only the mail the owner has not been told about yet. Items without a key are always kept.
+pub fn untold(items: Vec<MailItem>, told: &std::collections::HashMap<String, i64>) -> Vec<MailItem> {
+    items.into_iter().filter(|m| m.key.as_ref().map_or(true, |k| !told.contains_key(k))).collect()
+}
+
+/// `told` with `keys` added at `now`, entries older than a month dropped and the newest `TOLD_MAX` kept.
+pub fn told_with(
+    mut told: std::collections::HashMap<String, i64>,
+    keys: &[String],
+    now: i64,
+) -> std::collections::HashMap<String, i64> {
+    for k in keys {
+        told.insert(k.clone(), now);
+    }
+    told.retain(|_, ts| now - *ts <= TOLD_KEEP_SECS);
+    if told.len() > TOLD_MAX {
+        let mut v: Vec<(String, i64)> = told.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(TOLD_MAX);
+        told = v.into_iter().collect();
+    }
+    told
+}
+
+fn load_told(s: &super::store::Store) -> std::collections::HashMap<String, i64> {
+    s.meta_get(TOLD_META).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+/// Record that the owner has been told about these mail keys (spoken, or shown on the briefing card).
+pub fn mark_told(dir: &std::path::Path, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    super::with_store(dir, |s| {
+        let told = told_with(load_told(s), keys, now);
+        s.meta_set(TOLD_META, &serde_json::to_string(&told).unwrap_or_default());
+    });
+}
+
+/// A live mail alert was spoken: its mail is told, so the next briefing does not repeat it.
+/// Alert ids are "mail_<gmail id>" (one email) and "mail_batch_<first id>" (several, see `note_batch`).
+pub fn on_alert_spoken(dir: &std::path::Path, alert_id: &str) {
+    mark_told(dir, &alert_mail_keys(alert_id));
+}
+
+static BATCHES: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
+/// Remember which emails a batch alert covers, so speaking it marks all of them told.
+pub fn note_batch(alert_id: &str, mail_ids: &[String]) {
+    let Ok(mut g) = BATCHES.lock() else { return };
+    g.retain(|(a, _)| a != alert_id);
+    if g.len() >= 32 {
+        g.remove(0);
+    }
+    g.push((alert_id.to_string(), mail_ids.iter().map(|id| format!("mail:{id}")).collect()));
+}
+
+fn alert_mail_keys(alert_id: &str) -> Vec<String> {
+    if alert_id.starts_with("mail_batch_") {
+        return BATCHES
+            .lock()
+            .ok()
+            .and_then(|mut g| g.iter().position(|(a, _)| a == alert_id).map(|i| g.remove(i).1))
+            .unwrap_or_default();
+    }
+    match alert_id.strip_prefix("mail_") {
+        Some(id) if !id.is_empty() => vec![format!("mail:{id}")],
+        _ => vec![],
+    }
 }
 
 fn gather<R: tauri::Runtime>(
@@ -550,18 +660,23 @@ fn gather<R: tauri::Runtime>(
     resume: Vec<ResumeEntry>,
     events: Vec<AgendaItem>,
     session: Option<SessionOffer>,
+    reopen_question: Option<String>,
     health: super::health::Report,
     overnight: Option<crate::agent_outcomes::Record>,
 ) -> Input {
     use chrono::Timelike;
     let now = chrono::Utc::now().timestamp();
+    let names = SelfNames::load(dir);
     let mut mail: Vec<MailItem> = crate::memory::load_mail_watches(dir)
         .into_iter()
         .filter(|w| w.status == crate::google::types::WatchStatus::Active)
-        .map(|w| MailItem { sender: w.sender, subject: w.subject, deadline: w.initial_deadline_raw, category: None })
+        .map(|w| {
+            let key = Some(watch_key(&w));
+            MailItem { sender: w.sender, subject: w.subject, deadline: w.initial_deadline_raw, category: None, explain: None, key }
+        })
         .collect();
-    mail.extend(important_mail(dir, now));
-    let mail = scrub_mail(mail, &SelfNames::load(dir));
+    mail.extend(important_mail_with(dir, now, &names));
+    let mail = scrub_mail(mail, &names);
     Input {
         now,
         hour: chrono::Local::now().hour(),
@@ -572,6 +687,7 @@ fn gather<R: tauri::Runtime>(
         unfinished: crate::conversation::unfinished_requests(dir, now),
         events,
         session,
+        reopen_question,
         health_spoken: super::health::spoken_line(&health.to_speak),
         health_card: super::health::card_section(&health.all),
         overnight,
@@ -582,14 +698,14 @@ fn gather<R: tauri::Runtime>(
 /// snapshot when everything in it is already open or it is too old. Blocking.
 pub fn session_offer(dir: &std::path::Path, now: i64) -> Option<SessionOffer> {
     use super::{restore, session};
-    let snap = session::load_pending(dir)?;
+    let snap = session::pending_for_offer(dir, now)?;
     if now - snap.ts > session::MAX_AGE_SECS {
-        session::clear_pending(dir);
+        session::clear_pending_unless_rehearsal(dir);
         return None;
     }
     let plan = restore::plan(&snap, &restore::running_exes(), &|p| std::path::Path::new(p).exists());
     if plan.is_empty() {
-        session::clear_pending(dir);
+        session::clear_pending_unless_rehearsal(dir);
         return None;
     }
     Some(SessionOffer { summary: restore::describe(&plan.items), left_at: snap.ts })
@@ -617,12 +733,12 @@ async fn wait_until_ready() -> u64 {
 /// Wait (bounded) until the line just handed to the speech policy has been spoken and is over.
 async fn wait_until_quiet(max_secs: u64) {
     let start = std::time::Instant::now();
-    // Give the policy + heads-up beat time to start the line before we look for its end.
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    // Give the policy time to start the line before we look for its end (the scripted logon lines have no heads-up beat).
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     while (crate::orchestrator::has_active_request() || crate::early_hello::busy()) && start.elapsed().as_secs() < max_secs {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 }
 
 /// Speak the plain time-of-day hello unless one was spoken recently. `tag` names the trigger in the log
@@ -632,7 +748,7 @@ async fn submit_hello<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std::p
     // this normal hello takes over, so nobody is left without a greeting.
     let waited = std::time::Instant::now();
     while crate::early_hello::busy() && waited.elapsed().as_secs() < 330 {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
     // The early hello (played at this logon) already greeted: never a second one. Only the logon start is covered; a
     // later resume from sleep greets again as usual.
@@ -676,11 +792,16 @@ pub fn on_resume<R: tauri::Runtime>(app: tauri::AppHandle<R>, away_secs: u64) {
     if away_secs < RESUME_HELLO_MIN_AWAY_SECS {
         return;
     }
+    RESUME_HELLO_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     // A newer wake replaces an older waiting task (a brief wake with nobody there used to leave its task alive for hours).
     let my_gen = RESUME_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
-        let Ok(dir) = app.path().app_data_dir() else { return };
+        let Ok(dir) = app.path().app_data_dir() else {
+            RESUME_HELLO_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        };
         if !super::enabled(&dir) || !super::flag(&dir, "memcoreBriefing", true) {
+            RESUME_HELLO_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         // Silent while the lock screen is up: wait (bounded) for input, which only the owner can give.
@@ -690,7 +811,7 @@ pub fn on_resume<R: tauri::Runtime>(app: tauri::AppHandle<R>, away_secs: u64) {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             waited += 2;
             if RESUME_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                return;
+                return; // a newer wake owns the flag now
             }
             let idle = resume::user_idle_secs();
             let typed_recently = idle.map(|s| s < 10).unwrap_or(false);
@@ -701,12 +822,21 @@ pub fn on_resume<R: tauri::Runtime>(app: tauri::AppHandle<R>, away_secs: u64) {
             }
             if waited >= 180 {
                 println!("[BOOT] resume hello skipped: nobody came back within 3 min");
+                RESUME_HELLO_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         submit_hello(&app, &dir, "resume").await;
+        RESUME_HELLO_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// The welcome-back hello of a resume from sleep has not been spoken yet (it waits for the user to come back).
+static RESUME_HELLO_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn resume_hello_pending() -> bool {
+    RESUME_HELLO_PENDING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The spoken hello at logon / app start, then the once-a-day briefing. The hello is the cached
@@ -734,92 +864,190 @@ pub fn start_boot_briefing<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             tokio::time::sleep(std::time::Duration::from_secs(PRESENCE_POLL_SECS)).await;
             presence_waited += PRESENCE_POLL_SECS;
         }
-        // 1. The hello: every logon, short, cached, immediate.
-        let hello_spoken = submit_hello(&app, &dir, "boot").await;
-
-        // 2. The details, once a day (and always when the agents left news before the last shutdown).
+        // What this logon says besides the hello is decided first, so ALL of its preparation can run while the hello plays.
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let overnight = crate::agent_outcomes::peek(&dir, chrono::Utc::now().timestamp());
         let already = super::with_store(&dir, |s| s.meta_get("last_briefing_day").as_deref() == Some(today.as_str()))
             .unwrap_or(true);
-        if already && overnight.is_none() {
+        // The reopen question does not depend on the daily briefing: every logon asks it when there is something from the last
+        // session to bring back (it was lost whenever the briefing had already run that day).
+        let want_briefing = !(already && overnight.is_none()) || super::session::rehearsal_briefing();
+        let snapshot = BOOT_SNAPSHOT.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+
+        // 1. The hello: every logon, short, cached, immediate. While it plays (the early hello can take seconds to start and to
+        //    finish) the rest is prepared in parallel: either the reopen question alone (what is left of the last session, the
+        //    wording, its voice line in the cache) or the whole daily briefing (calendar, health, session, text, and its voice
+        //    rendered into the memory cache), so what follows the hello starts the moment it ends.
+        let hello_started = std::time::Instant::now();
+        let (hello_spoken, prepared, briefing_prep) = tokio::join!(
+            submit_hello(&app, &dir, "boot"),
+            async {
+                if want_briefing {
+                    None
+                } else {
+                    prepare_reopen(&app, &dir).await
+                }
+            },
+            async {
+                if want_briefing {
+                    prepare_briefing(&app, &dir, snapshot, overnight).await
+                } else {
+                    None
+                }
+            }
+        );
+        let hello_over = std::time::Instant::now();
+        crate::boot::mark_with("hello_end", &format!("hello spoken: {hello_spoken}, {} ms after the boot step began", hello_started.elapsed().as_millis()));
+
+        if !want_briefing {
             println!("[BOOT] skip briefing: already briefed today ({today})");
-            // The reopen question does not depend on the daily briefing: every logon asks it when there is something
-            // from the last session to bring back (it was lost whenever the briefing had already run that day).
-            ask_reopen_only(&app, &dir, hello_spoken).await;
+            ask_reopen_only(&app, &dir, hello_spoken, prepared, hello_over, hello_started).await;
             return;
         }
-        let snapshot = BOOT_SNAPSHOT.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-        let cap = std::time::Duration::from_secs(GATHER_CAP_SECS);
-        let events_fut = async {
-            if super::flag(&dir, "memcoreMail", true) {
-                tokio::time::timeout(cap, today_events()).await.unwrap_or_default()
-            } else {
-                vec![]
-            }
-        };
-        let session_fut = async {
-            if super::flag(&dir, "memcoreSession", true) {
-                let d = dir.clone();
-                let now = chrono::Utc::now().timestamp();
-                tokio::time::timeout(cap, tauri::async_runtime::spawn_blocking(move || session_offer(&d, now)))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-            } else {
-                None
-            }
-        };
-        let health_fut = async {
-            if super::flag(&dir, "memcoreHealth", true) {
-                // Health never delays the hello; it only decorates the details, so it gets a cap too.
-                tokio::time::timeout(cap * 2, super::health::run(&app, &dir)).await.unwrap_or_default()
-            } else {
-                super::health::Report::default()
-            }
-        };
-        let (events, session, health) = tokio::join!(events_fut, session_fut, health_fut);
-        let input = gather(&app, &dir, snapshot, events, session, health, overnight);
-        let Some(briefing) = build(&input) else {
+        let Some(pb) = briefing_prep else {
             println!("[BOOT] skip briefing: nothing to say (no resume/mail/events/session/health)");
             return;
         };
-        super::with_store(&dir, |s| s.meta_set("last_briefing_day", &today));
-        if input.overnight.is_some() {
-            crate::agent_outcomes::mark_told(&dir);
+        if !super::session::rehearsal() {
+            super::with_store(&dir, |s| s.meta_set("last_briefing_day", &today));
+            mark_told(&dir, &pb.told_now);
+            if pb.overnight {
+                crate::agent_outcomes::mark_told(&dir);
+            }
         }
         println!(
-            "[BOOT] briefing: session_offer={} health_spoken={} open_items={}",
-            input.session.is_some(),
-            input.health_spoken.is_some(),
-            briefing.items
+            "[BOOT] briefing: session_offer={} health_spoken={} open_items={} (voice ready: {})",
+            pb.session, pb.health, pb.items, pb.audio_ready
         );
         let spoken = if hello_spoken {
-            // The hello already greeted; let it finish before the details start.
-            wait_until_quiet(20).await;
-            without_greeting(&briefing.spoken, input.hour, input.name.as_deref(), input.friend)
+            // The hello already greeted; the early hello (native player) is over when `submit_hello` returned, a hello spoken
+            // through the speech policy is only handed over, so its end is waited for.
+            if !crate::early_hello::played_this_run() {
+                wait_until_quiet(20).await;
+            }
+            pb.after_hello.clone()
         } else {
-            briefing.spoken.clone()
+            pb.full.clone()
         };
         // The question is only armed once it has been spoken (see `speak_line`: ids that
         // start with "offer_" arm the reply window).
-        let id = if briefing.offers_restore {
+        let id = if pb.offers_restore {
             super::offer::set(super::offer::Offer::ReopenSession, false);
             "offer_boot_session"
         } else {
             "boot_briefing"
         };
+        crate::boot::mark_with("briefing_handed", &format!("{} ms after the hello ended", hello_over.elapsed().as_millis()));
         crate::proactive_policy::submit(&app, id.to_string(), spoken, crate::google::types::AlertUrgency::High);
     });
 }
 
-/// Only the short question "Do you want me to open all the apps you closed yesterday?", after the hello has finished.
-/// Nothing is said when there is nothing to reopen. The reply window arms once it has been spoken (`offer_` id).
-async fn ask_reopen_only<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std::path::Path, hello_spoken: bool) {
+/// The daily briefing, built and rendered while the hello plays.
+pub struct PreparedBriefing {
+    /// With its own greeting (nobody greeted before it).
+    pub full: String,
+    /// Without the greeting (the hello already said it).
+    pub after_hello: String,
+    pub offers_restore: bool,
+    pub items: usize,
+    pub session: bool,
+    pub health: bool,
+    pub overnight: bool,
+    /// Keys of the mail this briefing mentions: marked told once it is handed over.
+    pub told_now: Vec<String>,
+    /// Both texts are in the memory cache: they play with nothing to synthesise.
+    pub audio_ready: bool,
+}
+
+async fn prepare_briefing<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    dir: &std::path::Path,
+    snapshot: Vec<ResumeEntry>,
+    overnight: Option<crate::agent_outcomes::Record>,
+) -> Option<PreparedBriefing> {
+    let started = std::time::Instant::now();
+    let cap = std::time::Duration::from_secs(GATHER_CAP_SECS);
+    let events_fut = async {
+        if super::flag(dir, "memcoreMail", true) {
+            tokio::time::timeout(cap, today_events()).await.unwrap_or_default()
+        } else {
+            vec![]
+        }
+    };
+    let session_fut = async {
+        if super::flag(dir, "memcoreSession", true) {
+            let d = dir.to_path_buf();
+            let now = chrono::Utc::now().timestamp();
+            tokio::time::timeout(cap, tauri::async_runtime::spawn_blocking(move || session_offer(&d, now)))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        } else {
+            None
+        }
+    };
+    let health_fut = async {
+        if super::flag(dir, "memcoreHealth", true) {
+            // Health never delays the hello; it only decorates the details, so it gets a cap too.
+            tokio::time::timeout(cap * 2, super::health::run(app, dir)).await.unwrap_or_default()
+        } else {
+            super::health::Report::default()
+        }
+    };
+    let (events, session, health) = tokio::join!(events_fut, session_fut, health_fut);
+    // The varied question of today (the overnight variant has its own fixed wording).
+    let question = match (&session, &overnight) {
+        (Some(s), None) => {
+            let day = day_phrase(chrono::Utc::now().timestamp(), s.left_at);
+            let d = dir.to_path_buf();
+            tauri::async_runtime::spawn_blocking(move || super::phrase_bank::reopen_question(&d, &day)).await.ok()
+        }
+        _ => None,
+    };
+    let mut input = gather(app, dir, snapshot, events, session, question, health, overnight);
+    // Mail the owner was already told about (an earlier briefing, or a live alert) is never repeated:
+    // with nothing new the briefing says nothing about mail at all.
+    let told = super::with_store(dir, load_told).unwrap_or_default();
+    input.mail = untold(std::mem::take(&mut input.mail), &told);
+    let told_now: Vec<String> = input.mail.iter().filter_map(|m| m.key.clone()).collect();
+    let briefing = build(&input)?;
+    let full = briefing.spoken.clone();
+    let after_hello = without_greeting(&briefing.spoken, input.hour, input.name.as_deref(), input.friend);
+    // Rendered into the MEMORY cache only (mail subjects and calendar items must never reach the disk cache).
+    let (a, b) = if after_hello == full {
+        let ok = crate::tts::prepare_private_line(app, &full).await;
+        (ok, ok)
+    } else {
+        tokio::join!(crate::tts::prepare_private_line(app, &full), crate::tts::prepare_private_line(app, &after_hello))
+    };
+    println!("[BOOT] briefing prepared in {} ms (voice ready: {})", started.elapsed().as_millis(), a && b);
+    Some(PreparedBriefing {
+        full,
+        after_hello,
+        offers_restore: briefing.offers_restore,
+        items: briefing.items,
+        session: input.session.is_some(),
+        health: input.health_spoken.is_some(),
+        overnight: input.overnight.is_some(),
+        audio_ready: a && b,
+        told_now,
+    })
+}
+
+/// The reopen question, worked out while the hello plays: what is left of the last session, the wording (different every
+/// time, see `phrase_bank`) and its audio rendered into the voice cache.
+pub struct PreparedReopen {
+    pub question: String,
+    /// The voice line is in the cache: it plays with nothing to synthesise.
+    pub audio_ready: bool,
+}
+
+async fn prepare_reopen<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std::path::Path) -> Option<PreparedReopen> {
     if !super::flag(dir, "memcoreSession", true) {
-        return;
+        return None;
     }
+    let started = std::time::Instant::now();
     let d = dir.to_path_buf();
     let now = chrono::Utc::now().timestamp();
     let offer = tokio::time::timeout(
@@ -829,12 +1057,34 @@ async fn ask_reopen_only<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std
     .await
     .ok()
     .and_then(|r| r.ok())
-    .flatten();
-    let Some(offer) = offer else {
+    .flatten()?;
+    let day = day_phrase(now, offer.left_at);
+    let d2 = dir.to_path_buf();
+    let question = tauri::async_runtime::spawn_blocking(move || super::phrase_bank::reopen_question(&d2, &day)).await.ok()?;
+    let audio_ready = crate::tts::prepare_line(app, &question).await;
+    println!("[BOOT] reopen question prepared in {} ms (voice line ready: {audio_ready}): {question}", started.elapsed().as_millis());
+    crate::boot::mark_with("question_ready", &format!("voice line ready: {audio_ready}"));
+    Some(PreparedReopen { question, audio_ready })
+}
+
+/// Only the short question after the hello has finished. Nothing is said when there is nothing to reopen. The reply window arms
+/// once it has been spoken (`offer_` id). Prepared while the hello played, so it follows the hello without a gap.
+async fn ask_reopen_only<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    dir: &std::path::Path,
+    hello_spoken: bool,
+    prepared: Option<PreparedReopen>,
+    hello_over: std::time::Instant,
+    hello_started: std::time::Instant,
+) {
+    let _ = hello_started;
+    let Some(prepared) = prepared else {
         println!("[BOOT] no reopen question: nothing from the last session to bring back");
         return;
     };
-    if hello_spoken {
+    // The early hello (native player) is already over when `submit_hello` returned; a hello spoken through the speech policy
+    // is only handed over, so its end is waited for.
+    if hello_spoken && !crate::early_hello::played_this_run() {
         wait_until_quiet(20).await;
     }
     // Never replace a question that is already waiting for its answer (a shutdown, a confirmation).
@@ -842,10 +1092,12 @@ async fn ask_reopen_only<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std
         println!("[BOOT] no reopen question: another question is waiting");
         return;
     }
-    let question = reopen_question(&day_phrase(now, offer.left_at), now as u64);
-    println!("[BOOT] reopen question: {question}");
+    let _ = dir;
+    println!("[BOOT] reopen question: {} (voice line ready: {})", prepared.question, prepared.audio_ready);
     super::offer::set(super::offer::Offer::ReopenSession, false);
-    crate::proactive_policy::submit(app, "offer_boot_session".to_string(), question, crate::google::types::AlertUrgency::High);
+    println!("[BOOT] reopen question handed to speech {} ms after the hello ended", hello_over.elapsed().as_millis());
+    crate::boot::mark("question_handed");
+    crate::proactive_policy::submit(app, "offer_boot_session".to_string(), prepared.question, crate::google::types::AlertUrgency::High);
 }
 
 /// "Where did I leave off / show my briefing": built now from live data,
@@ -857,7 +1109,7 @@ pub async fn on_demand<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &std::
         .into_iter()
         .filter(|r| now - r.last_seen > CURRENT_WINDOW_SECS)
         .collect();
-    build(&gather(app, dir, resume, events, None, super::health::Report::default(), None))
+    build(&gather(app, dir, resume, events, None, None, super::health::Report::default(), None))
 }
 
 #[cfg(test)]
@@ -879,6 +1131,7 @@ mod tests {
             unfinished: vec![],
             events: vec![],
             session: None,
+            reopen_question: None,
             health_spoken: None,
             health_card: None,
             overnight: None,
@@ -1021,12 +1274,13 @@ mod tests {
     #[test]
     fn open_items_are_counted_never_invented() {
         let mut i = input();
-        i.mail = vec![MailItem { sender: "Prof. Rao".into(), subject: "Assignment 3".into(), deadline: Some("Friday 5 PM".into()), category: None }];
+        i.mail = vec![MailItem { sender: "Prof. Rao".into(), subject: "Assignment 3".into(), deadline: Some("Friday 5 PM".into()), category: None, explain: None, key: None }];
         i.unfinished = vec!["send the report to Asha".into()];
         let b = build(&i).unwrap();
         assert_eq!(b.items, 2);
         assert!(b.spoken.contains("2 things are open"), "{}", b.spoken);
-        assert!(b.spoken.contains("deadline Friday 5 PM"), "{}", b.spoken);
+        assert!(b.spoken.contains("Prof. Rao emailed you, with a deadline of Friday 5 PM"), "{}", b.spoken);
+        assert!(!b.spoken.contains("Assignment 3"), "the subject is not spoken: {}", b.spoken);
         assert!(b.card_md.contains("### Open (2)") && b.card_md.contains("I couldn’t finish"), "{}", b.card_md);
         assert!(!b.spoken.contains('%'), "no made-up progress numbers: {}", b.spoken);
     }
@@ -1036,7 +1290,7 @@ mod tests {
         let mut i = input();
         i.friend = true;
         i.hour = 2;
-        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None }];
+        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None, explain: None, key: None }];
         let b = build(&i).unwrap();
         assert!(b.spoken.starts_with("Welcome back, Lakshya."), "{}", b.spoken);
         i.name = None;
@@ -1069,6 +1323,8 @@ mod tests {
             subject: "Your project will be paused".into(),
             deadline: None,
             category: Some("database".into()),
+            explain: Some("Supabase may pause your project.".into()),
+            key: None,
         }];
         i.events = vec![
             AgendaItem { summary: "Dentist".into(), all_day: false, start_epoch: 0, end_epoch: 0, when_label: "3 PM".into() },
@@ -1076,7 +1332,8 @@ mod tests {
         ];
         let b = build(&i).unwrap();
         assert!(b.spoken.contains("You have 2 events today; the first is Dentist at 3 PM."), "{}", b.spoken);
-        assert!(b.spoken.contains("a database service warning from Supabase"), "{}", b.spoken);
+        assert!(b.spoken.contains("Supabase may pause your project"), "{}", b.spoken);
+        assert!(!b.spoken.contains("will be paused"), "an explanation, not the subject: {}", b.spoken);
         assert!(b.card_md.contains("### Today's calendar") && b.card_md.contains("Team sync"), "{}", b.card_md);
         // A calendar alone is enough to say something.
         let mut only = input();
@@ -1102,6 +1359,8 @@ mod tests {
                 snippet: String::new(),
                 labels: vec![],
                 date_ms: (now - age_h * 3600) * 1000,
+                rfc822_id: String::new(),
+                body: String::new(),
             };
             (Triage { category: cat, urgency: u, reason: "r".into() }, m)
         };
@@ -1129,6 +1388,89 @@ mod tests {
         let got = important_mail(&dir, now);
         assert_eq!(got.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(), vec!["High older", "Medium recent"]);
         assert_eq!(got[0].category.as_deref(), Some("exam"));
+        // each item carries its record key, so "already told" can follow it
+        assert_eq!(got[0].key.as_deref(), Some("mail:2"));
+        // mail the owner sent from one of their own addresses is never listed (it was "A message released your hall ticket")
+        let names = SelfNames::from_parts(&["me".into(), "me@college.ac.in".into()]);
+        let (t5, m5) = mk("5", "Hall ticket released", Category::Exam, AlertUrgency::High, 1);
+        let own = MailMeta { from_email: "me@college.ac.in".into(), ..m5 };
+        super::super::with_store(&dir, |s| {
+            s.observe(
+                &super::super::store::Observation {
+                    tier: Tier::Mail,
+                    key: "mail:5".into(),
+                    value: serde_json::to_string(&to_stored(&t5, &own, "me")).unwrap(),
+                    source: "gmail:me".into(),
+                    trust: super::super::store::Trust::Untrusted,
+                    pinned: false,
+                },
+                now,
+            )
+            .unwrap();
+        });
+        let got = important_mail_with(&dir, now, &names);
+        assert!(got.iter().all(|m| m.subject != "Hall ticket released"), "{got:?}");
+        assert_eq!(got.len(), 2);
+    }
+
+    fn item(key: Option<&str>) -> MailItem {
+        MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None, explain: None, key: key.map(str::to_string) }
+    }
+
+    #[test]
+    fn mail_already_told_is_never_repeated_and_new_mail_still_is() {
+        let told = told_with(Default::default(), &["mail:a".into(), "watch:w:3:Friday".into()], 1_000);
+        let left = untold(vec![item(Some("mail:a")), item(Some("mail:b")), item(Some("watch:w:3:Friday")), item(None)], &told);
+        assert_eq!(left.iter().map(|m| m.key.clone()).collect::<Vec<_>>(), vec![Some("mail:b".to_string()), None]);
+        // nothing new at all: no mail line in the briefing
+        let mut i = input();
+        i.mail = untold(vec![item(Some("mail:a"))], &told);
+        assert!(build(&i).map_or(true, |b| b.items == 0), "no open items when every email was already told");
+    }
+
+    #[test]
+    fn told_entries_expire_and_stay_bounded() {
+        let day = 24 * 3600;
+        let told = told_with(Default::default(), &["old".into()], 0);
+        let told = told_with(told, &["new".into()], 31 * day);
+        assert!(!told.contains_key("old") && told.contains_key("new"));
+        let keys: Vec<String> = (0..TOLD_MAX + 50).map(|n| format!("k{n}")).collect();
+        let told = told_with(Default::default(), &keys, 5);
+        assert_eq!(told.len(), TOLD_MAX);
+    }
+
+    #[test]
+    fn a_watched_thread_is_new_again_when_it_changes() {
+        let mut w = crate::google::types::ThreadWatchTarget {
+            watch_id: "w1".into(),
+            thread_id: "t".into(),
+            account_email: None,
+            initial_history_id: None,
+            sender: "Prof. Rao".into(),
+            subject: "Assignment".into(),
+            initial_deadline_raw: Some("Friday".into()),
+            message_count: 2,
+            created_at_ms: 0,
+            last_checked_ms: 0,
+            status: crate::google::types::WatchStatus::Active,
+        };
+        let first = watch_key(&w);
+        assert_eq!(first, watch_key(&w.clone()));
+        w.initial_deadline_raw = Some("Monday".into());
+        assert_ne!(first, watch_key(&w));
+        w.message_count = 3;
+        assert_ne!(first, watch_key(&w));
+    }
+
+    #[test]
+    fn a_spoken_live_alert_names_its_mail() {
+        assert_eq!(alert_mail_keys("mail_18f3"), vec!["mail:18f3".to_string()]);
+        assert!(alert_mail_keys("boot_briefing").is_empty());
+        assert!(alert_mail_keys("mail_").is_empty());
+        note_batch("mail_batch_x1", &["x1".into(), "x2".into(), "x3".into()]);
+        assert_eq!(alert_mail_keys("mail_batch_x1"), vec!["mail:x1".to_string(), "mail:x2".into(), "mail:x3".into()]);
+        // taken once
+        assert!(alert_mail_keys("mail_batch_x1").is_empty());
     }
 
     #[test]
@@ -1156,7 +1498,7 @@ mod tests {
     #[test]
     fn the_briefing_drops_its_greeting_once_a_hello_was_spoken() {
         let mut i = input();
-        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None }];
+        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None, explain: None, key: None }];
         let b = build(&i).unwrap();
         let g = greeting(i.hour, i.name.as_deref(), i.friend);
         assert!(b.spoken.starts_with(&g));
@@ -1237,6 +1579,7 @@ mod session_greeting_tests {
             unfinished: vec![],
             events: vec![],
             session: None,
+            reopen_question: None,
             health_spoken: None,
             health_card: None,
             overnight: None,
@@ -1350,26 +1693,53 @@ mod session_greeting_tests {
     fn the_owners_own_name_is_never_spoken_and_ci_mail_uses_the_short_line() {
         let names = SelfNames::from_parts(&["Chitkul Lakshya".to_string()]);
         let items = vec![
-            MailItem { sender: "Chitkul Lakshya".into(), subject: "[Engine-NEXUS/WINDOWS] Run failed: pages build and deployment".into(), deadline: None, category: Some("github".into()) },
-            MailItem { sender: "Chitkul Lakshya".into(), subject: "Assignment 3".into(), deadline: Some("Friday".into()), category: None },
-            MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None },
+            MailItem { sender: "Chitkul Lakshya".into(), subject: "[Engine-NEXUS/WINDOWS] Run failed: pages build and deployment".into(), deadline: None, category: Some("github".into()), explain: None, key: None },
+            MailItem { sender: "Chitkul Lakshya".into(), subject: "Assignment 3".into(), deadline: Some("Friday".into()), category: None, explain: None, key: None },
+            MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None, explain: None, key: None },
         ];
         let lines: Vec<String> = scrub_mail(items, &names).iter().map(mail_line).collect();
         assert!(lines[0].starts_with("Build failed in "), "{lines:?}");
-        assert!(lines[1].starts_with("an email about “Assignment 3”"), "{lines:?}");
+        assert_eq!(lines[1], "an email with a deadline of Friday", "no quoted subject: {lines:?}");
         assert!(lines[2].contains("Prof. Rao"), "someone else is still named: {lines:?}");
         assert!(lines.iter().all(|l| !l.contains("Chitkul") && !l.contains("Lakshya")), "{lines:?}");
         // A CI-looking subject from a non-GitHub sender is not shortened and keeps its sender and deadline.
         let spoof = scrub_mail(
-            vec![MailItem { sender: "Prof. Rao".into(), subject: "Run failed: CI - course/project".into(), deadline: Some("Friday".into()), category: None }],
+            vec![MailItem { sender: "Prof. Rao".into(), subject: "Run failed: CI - course/project".into(), deadline: Some("Friday".into()), category: None, explain: None, key: None }],
             &names,
         );
         assert_eq!((spoof[0].sender.as_str(), spoof[0].subject.as_str(), spoof[0].deadline.as_deref()), ("Prof. Rao", "Run failed: CI - course/project", Some("Friday")));
         // Nothing to hide: an empty name set keeps a plain sender.
         let kept = scrub_mail(
-            vec![MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None }],
+            vec![MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None, explain: None, key: None }],
             &SelfNames::none(),
         );
         assert_eq!(kept[0].sender, "Prof. Rao");
+    }
+
+    /// The daily briefing ends with the question chosen for today (varied wording), not the old fixed rotation.
+    #[test]
+    fn the_daily_briefing_ends_with_the_varied_question_it_was_given() {
+        let mut i = base();
+        i.session = Some(SessionOffer { summary: "Brave".into(), left_at: i.now - 3_600 });
+        i.reopen_question = Some("Shall I reopen everything, sir?".into());
+        let b = build(&i).expect("a briefing");
+        assert!(b.offers_restore);
+        assert!(b.spoken.ends_with("Shall I reopen everything, sir?"), "{}", b.spoken);
+        // without a chosen question the fixed rotation still produces a question (on-demand and older callers)
+        i.reopen_question = None;
+        let b2 = build(&i).expect("a briefing");
+        assert!(b2.spoken.ends_with('?'), "{}", b2.spoken);
+    }
+
+    /// The text that is prepared in advance for the daily briefing exists in two forms (with and without its greeting) and
+    /// the one without really is the other minus the hello.
+    #[test]
+    fn the_briefing_without_its_greeting_is_the_same_text_minus_the_hello() {
+        let mut i = base();
+        i.session = Some(SessionOffer { summary: "Brave".into(), left_at: i.now - 3_600 });
+        i.reopen_question = Some("Want me to pick up where you left off?".into());
+        let b = build(&i).expect("a briefing");
+        let after = without_greeting(&b.spoken, i.hour, i.name.as_deref(), i.friend);
+        assert!(b.spoken.ends_with(&after) && after.len() < b.spoken.len() && !after.starts_with("Welcome"), "{} | {after}", b.spoken);
     }
 }

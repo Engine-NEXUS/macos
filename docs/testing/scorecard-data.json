@@ -19,7 +19,7 @@
         "L": 85,
         "S": 85,
         "I": 80,
-        "note": "Cancel/call decision extracted and checked for all 16 states; stale doc comment rewritten."
+        "note": "Cancel/call decision checked for all 16 states. 2026-11-12: machine run of card 5.1 passed 6/6 on build df23b69c593545d4 after four fixes (miss counter, cancel during transcription and routing, alerts into an open mic). Owner voice and on-screen check still open."
     },
     {
         "area": "Voice front end",
@@ -45,16 +45,14 @@
     },
     {
         "area": "Voice front end",
-        "feature": "Streaming partial captions (Deepgram, optional)",
-        "tests": "3 tests",
-        "B": 80,
-        "T": 25,
-        "L": 20,
-        "S": 60,
-        "I": 60,
-        "note": "Optional, needs a key; stream module has no tests.",
-        "scope": "out",
-        "scope_reason": "D4: optional streaming captions needing a paid key; revisit if wanted"
+        "feature": "Live captions while you speak (local / Groq / Deepgram)",
+        "tests": "4 + 14 stream tests (real localhost WebSocket) + pre-roll 3 + stability 1 + Groq request 3 (stand-in server) + typing 9 + fake mic 2; 10 mutations; whole-app script (scripts/test-live-captions-e2e.mjs); second round: warm-server preference 1, model status 6 + card model 3, live source script (cold/warm) and Hub card check",
+        "B": 97,
+        "T": 90,
+        "L": 40,
+        "S": 85,
+        "I": 68,
+        "note": "2026-11-24: real local engine measured with synthetic speech through the whole app (first caption about 0.65 s, median word lag about 0.8 s, 0 confirmed words changed, words in the pill while speech still playing). Fixed: text only grows, all lines kept, pre-roll + seed fed, model off the event loop, unconfirmed tail dimmed. NOT run: a real microphone or person, Groq or Deepgram with a key; Groq (the default source with a key) is 1.5 to 2.5 s behind. Second round: a warm local server is preferred over Groq, the 250 MB model status + background download + Hub card exist (proven in the real app). Open: auto-start of the download, keeping the server warm by choice, the end-of-speech flush. docs/research/live-captions-4-star-2026-11-24.md"
     },
     {
         "area": "Voice front end",
@@ -191,13 +189,13 @@
     {
         "area": "Understanding",
         "feature": "Admin brain (Qwen, admin only)",
-        "tests": "0 client tests",
+        "tests": "10 client + 5 gate tests",
         "B": 80,
-        "T": 30,
+        "T": 55,
         "L": 35,
-        "S": 70,
+        "S": 80,
         "I": 50,
-        "note": "Compiled out of family builds.",
+        "note": "2026-11-24: one gate (sanitise, cap invented labels, configured confidence floor) now covers single commands AND every step of \"X then Y\" (it had none); one port source; admin check on phrasing; atomic start (5 mutations). brain_server.py is not in the repo, so the trust handshake is not done. Compiled out of family builds.",
         "scope": "out",
         "scope_reason": "D2: compiled out of family builds; scored only for the admin build"
     },
@@ -218,10 +216,10 @@
         "tests": "16 tests",
         "B": 100,
         "T": 65,
-        "L": 45,
+        "L": 75,
         "S": 80,
         "I": 60,
-        "note": "Typed ActionSpec, shared policy; live walkthrough pending."
+        "note": "Typed ActionSpec, shared policy; live walkthrough pending. 2026-11-12: machine run of card 5.13 passed 13/13 on build 95f3621b8fbc0b88; 11 of 18 centres exercised; owner voice open."
     },
     {
         "area": "Understanding",
@@ -273,10 +271,10 @@
         "tests": "55",
         "B": 90,
         "T": 85,
-        "L": 45,
+        "L": 60,
         "S": 95,
         "I": 70,
-        "note": "16 new tests: seed validity, precedence for 5 real app cases, terminals never inherit Ctrl+C/Z/S/X/A/Y, router gates and call order. No wrong chord found in the seed. Tested on Notepad only live."
+        "note": "16 new tests: seed validity, precedence for 5 real app cases, terminals never inherit Ctrl+C/Z/S/X/A/Y, router gates and call order. No wrong chord found in the seed. Tested on Notepad only live. 2026-11-12: new tab verified in Edge (44 ms); unmapped-app claim made honest; Brave, Notepad, terminal not run."
     },
     {
         "area": "Desktop control",
@@ -295,32 +293,32 @@
         "tests": "53",
         "B": 100,
         "T": 90,
-        "L": 45,
+        "L": 75,
         "S": 95,
         "I": 75,
-        "note": "Spoken grammar -> confirm -> trash -> undo on real folders (unicode, long names, clashes, forbidden places, wrong origin). Still needs: one spoken delete and undo by voice (W3)."
+        "note": "Spoken grammar -> confirm -> trash -> undo on real folders (unicode, long names, clashes, forbidden places, wrong origin). Still needs: one spoken delete and undo by voice (W3). 2026-11-12: machine run of card 5.14 on build 95f3621b8fbc0b88: read-back, yes, trash, undo, wipe refusal pass; one decline mangled by the speech engine; owner voice open."
     },
     {
         "area": "Desktop control",
         "feature": "Screen analysis / narrated tour",
-        "tests": "60 Rust tour tests, 11 drawing styles previewed in a browser harness",
+        "tests": "60 Rust tour tests (+2), 12 frontend tour-flow tests (+4), 14/14 mutations killed on the tour engine, failure lines, ladder classification and capture re-checks",
         "B": 96,
-        "T": 80,
+        "T": 88,
         "L": 30,
-        "S": 78,
+        "S": 84,
         "I": 55,
-        "note": "Vision call now has a 20 s per-request limit (was 4 s, which made every tour fall back to OCR); text-only fallback explains the screen instead of reading junk; the model picks how to draw each item and states the intent; sidebar screenshots zoom. NOT run live: real Gemini latency, 125/150% scaling alignment, speech/callout timing."
+        "note": "2026-11-22: vision failures are spoken with their real cause (no key, quota, rejected key, 503, offline, timeout) instead of one generic line; ladder classification and every safety rule mutation-checked (docs/testing/runs/screen-tour-failures-20261122.md). Vision call has a 20 s per-request limit; text-only fallback explains the screen. NOT run live (owner NEXUS running, harness would stop it): Gemini latency, 125/150% scaling alignment, speech/callout timing, answer quality. Owner script part A."
     },
     {
         "area": "Desktop control",
         "feature": "Vision-grounded click",
-        "tests": "43 tests",
+        "tests": "81 + 3 wiring tests",
         "B": 85,
-        "T": 66,
+        "T": 75,
         "L": 25,
-        "S": 70,
+        "S": 85,
         "I": 40,
-        "note": "Measurement harness written (UIA ground truth vs the vision model, kept in the working tree with other uncommitted vision work); NOT run: it sends a screenshot of the whole screen to a cloud provider, so it needs a clean desktop. Found: Groq vision models are decommissioned, so auto uses Gemini only."
+        "note": "2026-11-24: the vision path now vets the foreground window before any screenshot is sent (bank / password-manager / unidentified windows refused aloud), rechecks the window before clicking, and says \"appears to be\" for a cloud-found click (3 mutations). Whole-primary-screen only; second monitor and race mode (sends to both providers) still open; measurement harness still not run. Measurement harness written (UIA ground truth vs the vision model, kept in the working tree with other uncommitted vision work); NOT run: it sends a screenshot of the whole screen to a cloud provider, so it needs a clean desktop. Found: Groq vision models are decommissioned, so auto uses Gemini only."
     },
     {
         "area": "Desktop control",
@@ -339,10 +337,10 @@
         "tests": "15+ tests",
         "B": 100,
         "T": 55,
-        "L": 80,
+        "L": 90,
         "S": 75,
         "I": 70,
-        "note": "Used constantly; duplicate-window bug fixed."
+        "note": "Used constantly; duplicate-window bug fixed. 2026-11-12: machine run of card 5.2 passed 5/5 on build df23b69c593545d4; Calculator close fixed after."
     },
     {
         "area": "Desktop control",
@@ -534,24 +532,24 @@
     {
         "area": "Memory and proactive",
         "feature": "Proactive-speech policy",
-        "tests": "15 tests",
+        "tests": "29 policy tests incl. 300 replayed 2-hour timelines (checked on every spoken line), 14/14 mutations killed",
         "B": 90,
-        "T": 70,
+        "T": 88,
         "L": 10,
         "S": 85,
         "I": 55,
-        "note": "Thresholds are hypotheses; nothing emits a Critical alert yet."
+        "note": "Replay of 1,000 generated timelines measured: Critical p95 8 s, Medium p50 20 s, 84 % of Medium and 86 % of High alerts spoken (docs/testing/runs/proactive-policy-timeline-20261122.md); the timelines are generated, not recorded, so thresholds are still hypotheses and I is unchanged. Nothing emits a Critical alert yet. Not run live (meeting, Focus Mode): owner script part C."
     },
     {
         "area": "Memory and proactive",
         "feature": "WhatsApp priority people (read-only)",
-        "tests": "17+8 tests",
+        "tests": "17+8 + 1 wording test",
         "B": 85,
-        "T": 65,
+        "T": 70,
         "L": 5,
         "S": 90,
         "I": 50,
-        "note": "OFF by default; read-receipt side effects unknown."
+        "note": "2026-11-24: removed the unverified \"sender will not see blue ticks\" promise from the chat card and the settings panel (1 mutation). The two-phone read-receipt experiment is still the only thing that moves Live. OFF by default; read-receipt side effects unknown."
     },
     {
         "area": "Memory and proactive",
@@ -611,13 +609,13 @@
     {
         "area": "Integrations",
         "feature": "Maps / Places / Directions",
-        "tests": "20",
+        "tests": "71 focused tests + 17 mutations + live run",
         "B": 95,
-        "T": 75,
-        "L": 55,
-        "S": 80,
-        "I": 68,
-        "note": "Fixed: # and % and non-ASCII were not encoded in map URLs (apartment #4 truncated the query); empty/long addresses and HTTP errors now give speakable errors."
+        "T": 85,
+        "L": 60,
+        "S": 85,
+        "I": 74,
+        "note": "2026-11-25: keyless open-map routes with steps (OSRM / Nominatim), location problems named, private places never sent; 19-turn live run in the isolated build. Voice, location refused, a reminder firing and live traffic NOT run. Record: docs/changes/208, 209."
     },
     {
         "area": "Integrations",
@@ -736,67 +734,67 @@
     {
         "area": "Platform and quality",
         "feature": "Installer / release pipeline",
-        "tests": "-",
-        "B": 70,
-        "T": 30,
-        "L": 35,
-        "S": 60,
+        "tests": "19 node tests + 14 mutations (version sync, download pins); 34-check silent install/uninstall smoke script passed once in a clean Windows 11 Sandbox",
+        "B": 85,
+        "T": 55,
+        "L": 55,
+        "S": 65,
         "I": 50,
-        "note": "NSIS broken locally; MSI built; start-menu shortcut points at a stale exe."
+        "note": "2026-11-16 source pass (plan 194, change 198): family build by default, one Windows release workflow with checksums and a draft release, Python download pinned in the template (SHA-256 set, signature checked), unpinned 337 MB model download removed, shortcut repointing. 2026-11-17: the admin-variant installer (74,991,120 bytes, SHA-256 d3e4906e..., unsigned) installed and uninstalled cleanly in a fresh Windows Sandbox: 34 of 34 checks (files, Add/Remove entry, Publisher, nexus:// link, Start-menu shortcut, real Python 3.12, 9 pip packages, nothing left after uninstall). A first run crashed after the Python download (fixed by quiet curl output) and a second stalled while the Sandbox session was disconnected, so the 40-minute install time is NOT representative. Still open: app never launched after install, no upgrade-over-old-version test, family build not compiled, no signing or updater, pip packages are ranges (no exact lock), install time unmeasured."
     },
     {
         "area": "Desktop control",
         "feature": "Reverse engineer website/app",
-        "tests": "28 scanner + 15 app + 21 scroll + 12 runner tests",
-        "B": 85,
-        "T": 65,
-        "L": 0,
-        "S": 80,
-        "I": 40,
-        "note": "Built, never run live: stack scanner (private-address safe; a disguised-IPv6 hole was found by tests and fixed), app inspector, Tech Stack sidebar view (previewed light and dark), scrolling tour runner (window move, scroll and restore are untested). Needs the owner walkthrough on two real sites."
+        "tests": "353 focused tests + 12 mutations + 55 tuned and 29 unseen real sites + live run",
+        "B": 90,
+        "T": 80,
+        "L": 45,
+        "S": 90,
+        "I": 55,
+        "note": "2026-11-25: first successful live scans (isolated build): hidden render through a new guard proxy, named sites, refusals. Unseen-site recall 25/33 (75.8%, CI 59-87) vs 24/33 before; tuned sites 70/78. Tour, browser hand-off, app scan and voice NOT run live. Record: docs/changes/209."
     },
     {
         "area": "Platform and quality",
         "feature": "Window theming (solid panels)",
-        "tests": "guard script over 11 CSS files + self-test",
+        "tests": "gate self-test (16 fixtures), 10/10 mutations on the real stylesheets, registry over 17 CSS files + blur scan of all panel CSS",
         "B": 90,
-        "T": 70,
+        "T": 85,
         "L": 0,
-        "S": 70,
+        "S": 78,
         "I": 60,
-        "note": "About 20 translucent or blurred layers removed from panel windows; a guard script fails CI if they return. Not seen in the real app yet; the guard only covers the surfaces it lists."
+        "note": "About 20 translucent or blurred layers removed from panel windows. Gate hardened 2026-11-22: resolves CSS variables across all themes, catches slash-alpha / transparent / color-mix, scans every panel stylesheet for blur, registers the hub, setup and stack roots (docs/testing/runs/window-opacity-gate-20261122.md). Still not seen in the real app: no screenshot of any panel in either theme; owner steps in four-star-screen-tour-owner-script.md part B."
     },
     {
         "area": "Desktop control",
         "feature": "Focus Mode (Hand Mode load control)",
-        "tests": "~60 tests, 4 mutations",
+        "tests": "~65 tests incl. 4 real-process tests, 7 mutations",
         "B": 90,
-        "T": 75,
+        "T": 85,
         "L": 0,
         "S": 80,
         "I": 20,
-        "note": "Own-loop gating, CPU-priority lowering of other heavy apps with exact restore and crash recovery; unit-tested only. No Task Manager before/during/after proof and no Hand Mode lag baseline; GPU share is not controlled."
+        "note": "2026-11-24: lower / restore now proven on a real child process (priority class and EcoQoS read back, reused-PID and dead-process guards, 3 mutations). Still no Task Manager proof on the owner apps and no Hand Mode lag baseline. Own-loop gating, CPU-priority lowering of other heavy apps with exact restore and crash recovery; unit-tested only. No Task Manager before/during/after proof and no Hand Mode lag baseline; GPU share is not controlled."
     },
     {
         "area": "Integrations",
         "feature": "GitHub by voice without owner (repo, PR list, PR number search)",
-        "tests": "~70 tests",
+        "tests": "~75 tests",
         "B": 90,
-        "T": 80,
+        "T": 83,
         "L": 0,
         "S": 80,
         "I": 30,
-        "note": "analyse zync, the PR in zync (list), PR 34 (search all repos); pinned sidebar list and set_view race fixed. Not run against real accounts, an SSO org or a name under two owners."
+        "note": "2026-11-24: pinned that every destructive confirmation names the resolved owner/repo after a loose match. Still not run against real accounts, SSO or a name under two owners. analyse zync, the PR in zync (list), PR 34 (search all repos); pinned sidebar list and set_view race fixed. Not run against real accounts, an SSO org or a name under two owners."
     },
     {
         "area": "Memory and proactive",
         "feature": "Notification brain: state machine and GitHub Actions / deploy watchers",
-        "tests": "~90 tests, 12 mutations",
+        "tests": "~100 tests, 15 mutations",
         "B": 90,
-        "T": 80,
+        "T": 90,
         "L": 0,
-        "S": 80,
+        "S": 85,
         "I": 30,
-        "note": "Failed / still failing / fixed per entity, persisted; GitHub Actions plus Vercel, Render, Netlify watchers. No live failing workflow or deploy, restart-while-failing, or team account run."
+        "note": "2026-11-24: GitHub watcher now groups runs by workflow and branch (a passing docs workflow no longer announces \"green again\" while CI is red; a failing feature branch is not the build); real public Actions payload used as a fixture (3 mutations). Still no live failing workflow or deploy. Failed / still failing / fixed per entity, persisted; GitHub Actions plus Vercel, Render, Netlify watchers. No live failing workflow or deploy, restart-while-failing, or team account run."
     }
 ]

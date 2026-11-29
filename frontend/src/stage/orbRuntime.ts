@@ -11,11 +11,13 @@
 //
 // Call `initOrbRuntime()` once from stage/main.tsx on mount.
 
+import { stateAfterBargeResume } from "./bargeOrb";
 import { preloadSileroVad, preloadMicVad, stopVad } from "../audio/vad";
-import { abortCapture, processTranscript } from "../audio/recorder";
+import { abortCapture, processTranscript, resetMissStreak } from "../audio/recorder";
 import { stopTts, isRustTtsPlaying } from "../audio/ttsPlayer";
 import { transcribeAudio } from "../audio/stt";
 import { useAssistant } from "../store/assistant";
+import { normalizeOrbDesigns } from "../avatar/orbActivity";
 import { setBargedIn, clearBargedIn, clearDialogContext } from "../net/wsBridge";
 import { isDuplicateListen } from "../net/listenDedupe";
 
@@ -34,31 +36,37 @@ let lastFollowupListenOrigin: string | null = null;
  *  enough: the Rust cpal capture must be started explicitly, or the orb
  *  shows "listening" while Rust captures nothing (live bug, doc 44 —
  *  the confirm window already did this; the shared path didn't). */
-export function triggerFollowupListen(hotMic = false): void {
+export function triggerFollowupListen(hotMic = false, noSpeechMs?: number): void {
   // Duplicate-listen guard (R3): independent re-arm paths can land together;
   // the second would restart a live capture and run the wake handler twice.
   const origin = hotMic ? "hot_mic" : "direct";
+  const dedupeOrigin = noSpeechMs !== undefined ? "followup_window" : origin;
   const nowMs = Date.now();
-  if (isDuplicateListen(nowMs, lastFollowupListenAt, lastFollowupListenOrigin, origin)) {
+  if (isDuplicateListen(nowMs, lastFollowupListenAt, lastFollowupListenOrigin, dedupeOrigin)) {
     console.log(
-      `[NEXUS] followup listen skipped: duplicate ${origin} re-arm (+${nowMs - lastFollowupListenAt}ms)`,
+      `[NEXUS] followup listen skipped: duplicate ${dedupeOrigin} re-arm (+${nowMs - lastFollowupListenAt}ms)`,
     );
     return;
   }
   lastFollowupListenAt = nowMs;
-  lastFollowupListenOrigin = origin;
+  lastFollowupListenOrigin = dedupeOrigin;
   autoReopenFromFollowup = true;
   const w = window as any;
   if (w.__NEXUS_WAKE__) {
     // P2 double-wake audit: followup relistens also funnel through the
     // wake handler — tag the source so doubles are attributable.
-    (w.__NEXUS_WAKE_SOURCE as string | undefined) = hotMic ? "followup-hotmic" : "followup";
+    (w.__NEXUS_WAKE_SOURCE as string | undefined) = noSpeechMs !== undefined
+      ? "followup-window"
+      : hotMic ? "followup-hotmic" : "followup";
     w.__NEXUS_WAKE__();
   }
   import("@tauri-apps/api/core")
     // origin: "hot_mic" = the ghost hot-mic loop re-opened the mic by itself, so the Phase 8
     // directed-speech gate applies to what it hears; every other caller is an explicit turn.
-    .then(({ invoke }) => invoke("start_stt_capture", { origin: hotMic ? "hot_mic" : "direct" }))
+    .then(({ invoke }) => invoke("start_stt_capture", {
+      origin: hotMic ? "hot_mic" : "direct",
+      ...(noSpeechMs !== undefined ? { noSpeechMs } : {}),
+    }))
     .catch((e) => {
       console.warn("[NEXUS] followup listen: Rust capture not started:", e);
     });
@@ -114,6 +122,7 @@ async function startListening() {
   // Second Ctrl+Space press while listening = cancel the call.
   if (s.state === "listening") {
     console.log("[NEXUS] second press while listening → aborting capture");
+    void import("../net/followUp").then((m) => m.markFollowUpClosed()).catch(() => {});
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const res = await invoke<{ had_speech: boolean; elapsed_ms: number }>(
@@ -139,6 +148,9 @@ async function startListening() {
   const wasSpeaking = s.state === "speaking";
   const isAutoReopen = autoReopenFromFollowup;
   autoReopenFromFollowup = false; // consume the flag
+  if (!isAutoReopen) {
+    void import("../net/followUp").then((m) => m.markFollowUpClosed()).catch(() => {});
+  }
   const { isLongRunningInFlight } = await import("../net/wsBridge");
   const longRunningActive = isLongRunningInFlight();
   if (wasSpeaking || s.state === "thinking") {
@@ -157,10 +169,10 @@ async function startListening() {
       console.log("[NEXUS] barge-in/turn-transition: cancelling current turn");
       stopTts();
       stopVad();
-      await abortCapture().catch((e) => console.warn("[NEXUS] barge-in abortCapture failed:", e));
+      await abortCapture(true).catch((e) => console.warn("[NEXUS] barge-in abortCapture failed:", e));
     }
     if (wasSpeaking && !isAutoReopen) {
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 100));
     }
   } else {
     clearBargedIn();
@@ -232,6 +244,7 @@ async function setupOrbWakeListener() {
   try {
     const { listen } = await import("@tauri-apps/api/event");
     await listen<{ source?: string }>("orb:wake", (event) => {
+      resetMissStreak();
       (window as any).__NEXUS_WAKE_SOURCE = event.payload?.source ?? "orb:wake";
       (window as any).__NEXUS_WAKE__?.();
     });
@@ -240,6 +253,7 @@ async function setupOrbWakeListener() {
     });
     await listen("orb:cancel", async () => {
       console.log("[NEXUS] orb:cancel received — canceling active agent & resetting orb");
+      resetMissStreak();
       stopTts();
       stopVad();
       await abortCapture().catch((e) => console.warn("[NEXUS] cancel abortCapture failed:", e));
@@ -251,7 +265,22 @@ async function setupOrbWakeListener() {
       // turn-end:keep-raw explicit user cancel (Ctrl+Space): the hot mic must not relisten
       s.reset();
     });
-    console.log("[NEXUS] orb:wake / orb:first_run_greeting / orb:cancel listeners registered");
+    // Speaking over NEXUS (no wake word): Rust ducks the voice and opens a capture. Show the
+    // listening form at once WITHOUT stopping speech or aborting anything; `barge:resume` puts the
+    // orb back to speaking when what was heard turned out to be echo or noise.
+    await listen("barge:duck", () => {
+      const s = useAssistant.getState();
+      console.log("[TURN] barge duck: orb -> listening (speech ducked, not stopped)");
+      s.setVisible(true);
+      s.setState("listening");
+    });
+    await listen("barge:resume", () => {
+      const s = useAssistant.getState();
+      console.log("[TURN] barge resume: not for NEXUS, continuing speech");
+      const next = stateAfterBargeResume(s.state, isRustTtsPlaying());
+      if (next) s.setState(next);
+    });
+    console.log("[NEXUS] orb:wake / orb:first_run_greeting / orb:cancel / barge listeners registered");
   } catch (err) {
     console.warn("[NEXUS] Failed to register orb wake listeners:", err);
   }
@@ -568,9 +597,7 @@ export function initOrbRuntime(): void {
         orbCapsuleStyle?: "classic" | "pebble";
         orbWakeupMode?: number;
         orbInteriorGenesis?: number;
-        orbThinkMode?: number;
-        orbSpeakMode?: number;
-        orbListenMode?: number;
+        orbDesigns?: Record<string, string>;
       }>("get_settings");
       if (s?.orbColor) {
         useAssistant.getState().setOrbColor(s.orbColor);
@@ -587,14 +614,8 @@ export function initOrbRuntime(): void {
       if (s?.orbInteriorGenesis) {
         useAssistant.getState().setOrbInteriorGenesis(s.orbInteriorGenesis);
       }
-      if (s?.orbThinkMode) {
-        useAssistant.getState().setOrbThinkMode(s.orbThinkMode);
-      }
-      if (s?.orbSpeakMode) {
-        useAssistant.getState().setOrbSpeakMode(s.orbSpeakMode);
-      }
-      if (s?.orbListenMode) {
-        useAssistant.getState().setOrbListenMode(s.orbListenMode);
+      if (s?.orbDesigns) {
+        useAssistant.getState().setOrbDesigns(normalizeOrbDesigns(s.orbDesigns));
       }
     } catch (_) {}
 
@@ -620,10 +641,9 @@ export function initOrbRuntime(): void {
           useAssistant.getState().setOrbPosition(p);
         }
       });
-      await listen<{ think?: number; speak?: number; listen?: number }>("orb:morphology_changed", (e) => {
-        if (e.payload?.think) useAssistant.getState().setOrbThinkMode(e.payload.think);
-        if (e.payload?.speak) useAssistant.getState().setOrbSpeakMode(e.payload.speak);
-        if (e.payload?.listen) useAssistant.getState().setOrbListenMode(e.payload.listen);
+      // Every save broadcasts the whole settings object: pick the activity -> orb design map out of it.
+      await listen<{ orbDesigns?: unknown }>("settings:updated", (e) => {
+        useAssistant.getState().setOrbDesigns(normalizeOrbDesigns(e.payload?.orbDesigns));
       });
     } catch (_) {}
   })();

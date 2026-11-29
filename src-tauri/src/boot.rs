@@ -25,6 +25,46 @@ pub fn first_audio() {
     FIRST_AUDIO.call_once(|| mark("first_audio"));
 }
 
+/// The next sound that starts playing gets this mark (used to time "line handed to speech" -> "audio is audible").
+static NEXT_AUDIO_MARK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn mark_next_audio(name: &str) {
+    if let Ok(mut g) = NEXT_AUDIO_MARK.lock() {
+        *g = Some(name.to_string());
+    }
+}
+
+/// Called by the player the moment a sound starts: writes the pending mark, if any.
+pub fn audio_started() {
+    let pending = NEXT_AUDIO_MARK.lock().ok().and_then(|mut g| g.take());
+    if let Some(name) = pending {
+        mark(&name);
+    }
+}
+
+/// Milliseconds between the last `from` mark of `pid` and the first `to` mark after it, from the timeline text. Pure.
+pub fn gap_ms(timeline: &str, pid: u32, from: &str, to: &str) -> Option<i64> {
+    let marks: Vec<(u64, String)> = timeline
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["pid"].as_u64() == Some(pid as u64))
+        .filter_map(|v| Some((v["at"].as_u64()?, v["mark"].as_str()?.to_string())))
+        .collect();
+    let start = marks.iter().rposition(|(_, m)| m == from)?;
+    let end = marks[start..].iter().find(|(_, m)| m == to)?;
+    Some(end.0 as i64 - marks[start].0 as i64)
+}
+
+/// The mark a mark is measured from, for the spoken boot sequence.
+fn reference_for(name: &str) -> Option<&'static str> {
+    match name {
+        "question_audio_start" | "briefing_audio_start" => Some("hello_end"),
+        "ack_audio_start" | "apps_started" => Some("yes_received"),
+        "apps_done" => Some("apps_started"),
+        _ => None,
+    }
+}
+
 const TIMELINE_FILE: &str = "boot_timeline.jsonl";
 const TIMELINE_MAX_LINES: usize = 300;
 
@@ -37,13 +77,25 @@ const TIMELINE_MAX_LINES: usize = 300;
 /// Separate from the single-instance plugin's own mutex on purpose: the plugin only checks
 /// inside `Builder::run`, which is after the work this guard has to precede.
 pub fn claim_primary_instance() -> bool {
+    claim_primary_instance_inner()
+}
+
+/// The start-up lock's name for an app identity. A personal build keeps the historical name
+/// `Local\com.nexus.assistant-boot`; a contributor build has its own identity and so its own lock, which lets a
+/// contributor (or a tester) run beside an installed personal NEXUS instead of being refused by it. Found 2026-11-24:
+/// the isolated test copy exited at once because both identities shared one fixed lock name.
+pub(crate) fn primary_mutex_name(app_id: &str) -> String {
+    format!("Local\\{app_id}-boot\0")
+}
+
+fn claim_primary_instance_inner() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
 
-        let name: Vec<u16> = "Local\\com.nexus.assistant-boot\0".encode_utf16().collect();
+        let name: Vec<u16> = primary_mutex_name(crate::app_dirs::APP_ID).encode_utf16().collect();
         // The handle is intentionally never closed: the mutex must live as long as the process.
         let _handle = unsafe { CreateMutexW(std::ptr::null(), true, PCWSTR(name.as_ptr())) };
         let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -168,11 +220,38 @@ pub fn mark_with(name: &str, note: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{line}");
     }
+    if let Some(from) = reference_for(name) {
+        if let Some(ms) = std::fs::read_to_string(&path).ok().and_then(|t| gap_ms(&t, std::process::id(), from, name)) {
+            println!("[BOOT-TIMING] {from} -> {name}: {ms} ms");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gap_between_two_marks_is_read_from_the_timeline_of_the_same_process() {
+        let line = |at: u64, pid: u32, m: &str| format_mark(at, pid, m, Some(1), "");
+        let t = [
+            line(1_000, 7, "hello_end"),
+            line(1_050, 9, "question_audio_start"), // another process: ignored
+            line(1_320, 7, "question_audio_start"),
+            line(2_000, 7, "yes_received"),
+            line(2_090, 7, "ack_audio_start"),
+        ]
+        .join("\n");
+        assert_eq!(gap_ms(&t, 7, "hello_end", "question_audio_start"), Some(320));
+        assert_eq!(gap_ms(&t, 7, "yes_received", "ack_audio_start"), Some(90));
+        assert_eq!(gap_ms(&t, 7, "yes_received", "apps_done"), None, "no such mark yet");
+        // a second run: the LAST start mark counts
+        let t2 = format!("{t}\n{}\n{}", line(5_000, 7, "hello_end"), line(5_100, 7, "question_audio_start"));
+        assert_eq!(gap_ms(&t2, 7, "hello_end", "question_audio_start"), Some(100));
+        assert_eq!(reference_for("question_audio_start"), Some("hello_end"));
+        assert_eq!(reference_for("apps_done"), Some("apps_started"));
+        assert_eq!(reference_for("hello_end"), None);
+    }
 
     #[test]
     fn profile_is_reused_when_the_build_type_is_unchanged() {
@@ -234,5 +313,24 @@ mod tests {
         // ERROR_ALREADY_EXISTS, which is exactly the signal a second process would get.)
         let _first = claim_primary_instance(); // true unless a real NEXUS is running right now
         assert!(!claim_primary_instance());
+    }
+}
+
+#[cfg(test)]
+mod primary_lock_tests {
+    use super::primary_mutex_name;
+
+    #[test]
+    fn the_personal_lock_name_is_unchanged_and_a_contributor_has_its_own() {
+        assert_eq!(primary_mutex_name("com.nexus.assistant"), "Local\\com.nexus.assistant-boot\0", "installed personal builds keep the name older builds use");
+        assert_ne!(primary_mutex_name("com.nexus.assistant.contributor"), primary_mutex_name("com.nexus.assistant"));
+        assert!(primary_mutex_name("com.nexus.assistant.contributor").ends_with("-boot\0"));
+    }
+
+    #[test]
+    fn the_claim_uses_the_identity_of_the_build() {
+        let src = include_str!("boot.rs");
+        let body = src.split("fn claim_primary_instance_inner").nth(1).unwrap().split("// ---- WebView2 profile reset decision").next().unwrap();
+        assert!(body.contains("primary_mutex_name(crate::app_dirs::APP_ID)"));
     }
 }

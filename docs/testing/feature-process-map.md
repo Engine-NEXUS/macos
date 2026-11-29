@@ -5,40 +5,39 @@ Which runtime processes and threads each feature depends on, and what Focus Mode
 | Feature | Processes / threads | Under Hand Mode Focus Mode |
 |---|---|---|
 | Speaker verification / owner check | wake receiver thread, enrollment pipeline (Setup/Hub), keychain key | keeps running |
-| Installer / release pipeline | build scripts / Hub WebView2 | n/a |
 | Focus Mode (Hand Mode load control) | hand WebView2 renderer (camera + MediaPipe), hand-out thread, 80 ms watchdog, GPU shared with the stage WebView2 | owner of Focus Mode |
-| Reverse engineer website/app | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | GitHub by voice without owner (repo, PR list, PR number search) | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Notification brain: state machine and GitHub Actions / deploy watchers | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
-| Window theming (solid panels) | stage WebView2 (fullscreen overlay), hitbox thread (30-250 ms), stage watchdog (2 s), WebGL orb loop | never paused (a starved heartbeat destroys the stage) |
 | WhatsApp priority people (read-only) | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
-| Vision-grounded click | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Agent watch sidecar (spawn + watch CLIs) | agent hooks webhook (port 39220), agent_watch Node sidecar (39222, lazy), watch_runner (3 s) | keeps running |
+| Window theming (solid panels) | stage WebView2 (fullscreen overlay), hitbox thread (30-250 ms), stage watchdog (2 s), WebGL orb loop | never paused (a starved heartbeat destroys the stage) |
 | Leave-by reminders | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
-| Proactive-speech policy | proactive_policy engine + 2 s ticker | Medium alerts held, not dropped |
 | Boot hello / shutdown flow / resume hello | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Wake-up sound | on-demand rodio stream (closed 20 s after use), hotkey/wake callbacks | keeps running |
+| Vision-grounded click | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Profile, corrections, routines, review, curator | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Track all agents (announce each, summary) | agent hooks webhook (port 39220), agent_watch Node sidecar (39222, lazy), watch_runner (3 s) | keeps running |
 | Important-mail watcher + triage | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
+| Proactive-speech policy | proactive_policy engine + 2 s ticker | Medium alerts held, not dropped |
 | NLU fallback (BERT-Mini ONNX) | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
 | Endpointing / VAD / turn detection | capture loop, VAD, turn-detect ONNX | keeps running |
 | Device Links (phone / laptop pairing) | OAuth loopback listener, vault monitor (90 s), Worker HTTPS | vault monitor paused |
+| Installer / release pipeline | build scripts / Hub WebView2 | n/a |
 | Boot briefing + resume points | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Session snapshot / restore | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
-| Screen analysis / narrated tour | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Overnight record + morning briefing | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Live mode: WhatsApp / browser flows | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Timetable from an image + reminders | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Calendar read / add | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | TTS offline (Kokoro-82M) | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
+| Screen analysis / narrated tour | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Music control (Spotify / Apple Music) | media keys / deep links / Routes API | on demand |
 | Directed-speech gate (TV / side-talk filter) | capture loop, VAD, turn-detect ONNX | keeps running |
-| Main centre / 17 sub-centres validation | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
 | Compound commands ("X then Y") | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
 | Activity Manager (app-only history) | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | CI gates: dead code, IPC, turn-end, hygiene | build scripts / Hub WebView2 | n/a |
 | Hand mode (camera pointer) | hand WebView2 renderer (camera + MediaPipe), hand-out thread, 80 ms watchdog, GPU shared with the stage WebView2 | owner of Focus Mode |
+| Reverse engineer website/app | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | MCP connect system (Swiggy, Amazon, WhatsApp) | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
 | Google accounts + OAuth | OAuth loopback listener, vault monitor (90 s), Worker HTTPS | vault monitor paused |
 | Captions (word-by-word, black capsule) | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
@@ -47,9 +46,8 @@ Which runtime processes and threads each feature depends on, and what Focus Mode
 | Orb UI and turn lifecycle | stage WebView2 (fullscreen overlay), hitbox thread (30-250 ms), stage watchdog (2 s), WebGL orb loop | never paused (a starved heartbeat destroys the stage) |
 | Ghost mode (voice drives the PC) | ghost session state, hot-mic loop, drill runner, Esc shortcut | keeps running |
 | Mishearing normaliser + learned corrections | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
+| Live captions while you speak (local / Groq / Deepgram) | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
 | Local STT fallback (Moonshine) | stt-capture-rx thread, Groq HTTP client; Moonshine Python sidecar (port 39217, lazy, killed after 60 s idle) | sidecar is lazy; diagnostics sweep paused |
-| Maps / Places / Directions | media keys / deep links / Routes API | on demand |
-| Shortcut map + action router | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
 | Voice personas + offline twin swap | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
 | Agent hooks (Claude, Codex, Antigravity, Cursor, Gemini, OpenCode, Aider, Devin, Windsurf, Kilo, Copilot) | agent hooks webhook (port 39220), agent_watch Node sidecar (39222, lazy), watch_runner (3 s) | keeps running |
 | TTS volume lease / restore | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
@@ -59,11 +57,13 @@ Which runtime processes and threads each feature depends on, and what Focus Mode
 | Window tiling + display off | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
 | 9Router (Cerebras > Groq > Gemini > Worker) | OAuth loopback listener, vault monitor (90 s), Worker HTTPS | vault monitor paused |
 | Command Hub / settings UI | build scripts / Hub WebView2 | n/a |
-| Open / close / focus apps | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
-| Action Kernel (voice file control, quarantine delete, undo) | action_kernel (paths, policy, journal, audit JSONL), quarantine folders on disk | on demand |
+| Main centre / 17 sub-centres validation | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
 | Security: keychain, PII filter, sealed memory | OAuth loopback listener, vault monitor (90 s), Worker HTTPS | vault monitor paused |
+| Shortcut map + action router | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
+| Maps / Places / Directions | media keys / deep links / Routes API | on demand |
 | Keep-awake | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
 | Memory core (encrypted store, ranked recall, context pack) | memcore pollers (30-60 s ticks), session snapshot (60 s), resume sampler (30 s), activity sampler (2 s), sealed SQLite store | snapshot, resume, activity, curator, review, routines paused; mail/WhatsApp/leave-by keep polling and their speech is held |
+| Open / close / focus apps | foreground/UI Automation calls, SendInput, keep-awake poller (3 s) | keep-awake never paused |
 | Architecture mapper | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
 | Deterministic intent parser (regex tier) | regex tier in-process; BERT-Mini NLU sidecar (39218, lazy, 60 s idle); 9Router HTTP | on demand |
 | GitHub commands (PRs, merge, review) | GitHub REST/Worker calls, repo index cache (10 min), Gemini/Groq vision calls | on demand |
@@ -71,4 +71,5 @@ Which runtime processes and threads each feature depends on, and what Focus Mode
 | Cloudflare Worker | OAuth loopback listener, vault monitor (90 s), Worker HTTPS | vault monitor paused |
 | Global hotkey Ctrl+Space (call / cancel) | global shortcut handler, wake/cancel decision on the capture thread | keeps running |
 | TTS online (Edge, persistent connection) | Edge TTS connection, Kokoro ONNX (lazy), rodio playback, volume lease watchdog | cache refresh, voice sync and swap downloads deferred |
+| Action Kernel (voice file control, quarantine delete, undo) | action_kernel (paths, policy, journal, audit JSONL), quarantine folders on disk | on demand |
 | Cloud STT (Groq Whisper turbo) + hallucination filter | stt-capture-rx thread, Groq HTTP client; Moonshine Python sidecar (port 39217, lazy, killed after 60 s idle) | sidecar is lazy; diagnostics sweep paused |

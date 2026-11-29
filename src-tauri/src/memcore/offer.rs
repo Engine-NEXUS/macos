@@ -49,6 +49,9 @@ pub enum Offer {
     /// "I couldn't find 'mummy chat' exactly - did you mean Google Chat?"
     /// A guess from the app registry: nothing launches until the user says yes.
     OpenApp { display_name: String, spoken: String },
+    /// "I heard 'x' - Notepad or Notion? Say one or two." Two apps sound equally close to what was heard; the answer
+    /// picks one (and teaches the match). Nothing launches until the user picks.
+    OpenAppPick { choices: Vec<String>, spoken: String },
     /// "Add a Stop hook to Claude Code's settings so I know when it stops?" (`agent` = agent_hooks::Agent::name).
     /// Nothing is written until the user says yes.
     HookSetup { agent: String },
@@ -69,7 +72,7 @@ impl Offer {
             | Offer::PlanFollowUp
             | Offer::ReopenSession => REPLY_WINDOW_HIGH,
             Offer::AddEvent { .. } | Offer::AddSlots { .. } | Offer::CodeRabbitReview { .. } => REPLY_WINDOW_MEDIUM,
-            Offer::Start { .. } | Offer::Choose { .. } | Offer::OpenApp { .. } => REPLY_WINDOW_LOW,
+            Offer::Start { .. } | Offer::Choose { .. } | Offer::OpenApp { .. } | Offer::OpenAppPick { .. } => REPLY_WINDOW_LOW,
         }
     }
 }
@@ -155,6 +158,23 @@ pub fn take() -> Option<Offer> {
     o
 }
 
+/// A question was asked (or asked again) within `within` and has no answer yet: the next thing heard should be
+/// that answer. The proactive-speech policy holds alerts for this long, because an alert released in the
+/// half second between the end of the question and the answer window opening was heard as the answer
+/// ("Claude Code has finished, sir." -> "Sorry sir, was that a yes or a no?", live log 2026-11-12 04:35:37).
+pub fn asked_within(within: Duration) -> bool {
+    let g = lock();
+    match g.as_ref() {
+        Some(s) if s.armed => {
+            let now = Instant::now();
+            let window = s.offer.reply_window();
+            // `expires` was set to "asked at + reply window" when the question was armed or re-asked.
+            s.expires > now && s.expires.saturating_duration_since(now) + within >= window
+        }
+        _ => false,
+    }
+}
+
 /// True while a spoken question is waiting for its answer.
 pub fn is_armed() -> bool {
     let mut g = lock();
@@ -202,6 +222,8 @@ const ANSWER_VOCAB: &[&str] = &[
     // more ways to say yes ("absolutely", "sounds good", "by all means", "that would be great", "make it so")
     "absolutely", "definitely", "certainly", "of", "course", "sounds", "good", "alright", "correct", "agreed", "thing",
     "would", "be", "great", "by", "means", "make", "so", "why", "on", "right", "that's", "thats", "i", "fine",
+    // Hinglish yes ("kar do", "chalo"), and hedges ("maybe later", "not really")
+    "kar", "chalo", "chal", "maybe", "really",
     // no
     "no", "nope", "nah", "nahi", "skip", "cancel", "stop", "don't", "dont", "never", "mind", "nevermind",
     "not", "today", "leave", "need", "it's", "its", "i'm", "im", "rehne", "mat", "karo", "stay", "closed",
@@ -253,6 +275,8 @@ pub fn classify(text: &str) -> Reply {
         || has("no need")
         || has("it's fine")
         || has("its fine")
+        || has("i'm fine")
+        || has("im fine")
         || has("i'm good")
         || has("im good")
         || has("rehne do")
@@ -282,6 +306,8 @@ pub fn classify(text: &str) -> Reply {
         || has("thats right")
         || has("i do")
         || has("do it")
+        || has("kar do")
+        || has_word(&["chalo"])
         || has("go for it")
         || has("let's go")
         || has("let's start")
@@ -355,7 +381,7 @@ fn classify_reopen(text: &str) -> Reply {
     // "open them" can never approve a pending shutdown, merge or message.
     const VOCAB: &[&str] = &[
         "reopen", "open", "them", "it", "all", "everything", "apps", "app", "the", "other", "of", "those", "my", "windows", "and",
-        "restore", "bring", "back", "pick", "up", "stay", "closed",
+        "restore", "bring", "back", "pick", "up", "stay", "closed", "where", "i", "left", "off",
     ];
     // Yes-flavoured filler that may surround the request ("yes, open them", "ok bring them back sir").
     const FILLER: &[&str] = &[
@@ -409,6 +435,62 @@ pub fn classify_for(offer: &Offer, text: &str) -> Reply {
     }
 }
 
+/// The spoken question for [`Offer::OpenAppPick`].
+pub fn pick_question(spoken: &str, choices: &[String]) -> String {
+    let heard = spoken.trim();
+    match choices {
+        [a, b] => format!("I heard '{heard}' — {a} or {b}? Say one or two."),
+        _ => format!("I couldn't tell which app '{heard}' meant, sir."),
+    }
+}
+
+const PICK_FILLER: &[&str] = &[
+    "the", "number", "option", "pick", "choose", "open", "please", "nexus", "sir", "it", "that", "go", "with", "i", "mean", "meant", "said", "want",
+];
+
+/// Which of `choices` did the user pick? Accepts "one"/"1"/"first" and "two"/"2"/"second" (also the usual mishearings
+/// "won", "to", "too" when the reply is only filler around them), or a word that belongs to exactly one name
+/// ("the notion one"). `None` when it is neither clear nor unique, so the caller can ask again instead of guessing.
+pub fn parse_pick(text: &str, choices: &[String]) -> Option<usize> {
+    let w = words(text);
+    if w.is_empty() || w.len() > MAX_REPLY_WORDS || choices.len() < 2 {
+        return None;
+    }
+    let ordinal = |x: &str| match x {
+        "one" | "1" | "first" | "1st" | "won" => Some(0usize),
+        "two" | "2" | "second" | "2nd" => Some(1),
+        _ => None,
+    };
+    // Only filler around the number: the reply IS the number.
+    let mut core: Vec<&String> = w.iter().filter(|x| !PICK_FILLER.contains(&x.as_str())).collect();
+    // "second one" / "first one": the "one" is a noun there, the other word decides.
+    if core.len() == 2 && core.iter().any(|x| x.as_str() == "one") {
+        core.retain(|x| x.as_str() != "one");
+    }
+    if core.len() == 1 {
+        if let Some(i) = ordinal(core[0]) {
+            return Some(i).filter(|i| *i < choices.len());
+        }
+        if matches!(core[0].as_str(), "to" | "too") {
+            return Some(1);
+        }
+    }
+    // A distinctive word of exactly one name.
+    let mut hit: Option<usize> = None;
+    for (i, c) in choices.iter().enumerate() {
+        let mine = words(c);
+        let others: Vec<Vec<String>> = choices.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| words(o)).collect();
+        let said = w.iter().any(|x| x.len() >= 3 && mine.contains(x) && !others.iter().any(|o| o.contains(x)));
+        if said {
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some(i);
+        }
+    }
+    hit
+}
+
 /// Slots read from an image but not yet confirmed. Kept for 10 minutes so
 /// "add those" still works after the short reply window has closed.
 const DRAFT_TTL: Duration = Duration::from_secs(10 * 60);
@@ -434,6 +516,48 @@ pub static TEST_GUARD: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two() -> Vec<String> {
+        vec!["Notepad".to_string(), "Notion".to_string()]
+    }
+
+    #[test]
+    fn a_number_picks_one_of_two() {
+        let c = two();
+        for t in ["one", "1", "the first", "number one", "first one", "option 1", "Nexus one please", "won"] {
+            assert_eq!(parse_pick(t, &c), Some(0), "{t}");
+        }
+        for t in ["two", "2", "the second", "number two", "second one", "option 2", "to", "number to", "too"] {
+            assert_eq!(parse_pick(t, &c), Some(1), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_distinctive_name_word_picks_one() {
+        let c = vec!["Google Chrome".to_string(), "Google Chat".to_string()];
+        assert_eq!(parse_pick("chrome", &c), Some(0));
+        assert_eq!(parse_pick("the chat one", &c), Some(1));
+        // "google" belongs to both: not a pick.
+        assert_eq!(parse_pick("google", &c), None);
+        assert_eq!(parse_pick("chrome chat", &c), None);
+    }
+
+    #[test]
+    fn anything_unclear_is_not_a_pick() {
+        let c = two();
+        for t in ["", "yes", "maybe", "what is the weather today in delhi please", "three", "open spotify"] {
+            assert_eq!(parse_pick(t, &c), None, "{t:?}");
+        }
+        // "to" inside a real command is not a pick.
+        assert_eq!(parse_pick("go to the settings page", &c), None);
+    }
+
+    #[test]
+    fn the_pick_question_names_both_and_says_how_to_answer() {
+        let q = pick_question("note pod", &two());
+        assert!(q.contains("Notepad") && q.contains("Notion") && q.contains("one or two"), "{q}");
+        assert_eq!(Offer::OpenAppPick { choices: two(), spoken: "x".into() }.reply_window(), REPLY_WINDOW_LOW);
+    }
 
     #[test]
     fn yes_family() {
@@ -562,6 +686,20 @@ mod tests {
         assert_eq!(Offer::ReopenSession.reply_window(), REPLY_WINDOW_HIGH);
         assert_eq!(Offer::Start { title: "DSA".into(), activity: "dsa".into() }.reply_window(), REPLY_WINDOW_LOW);
         assert!(REPLY_WINDOW_HIGH < REPLY_WINDOW_MEDIUM && REPLY_WINDOW_MEDIUM < REPLY_WINDOW_LOW);
+    }
+
+    #[test]
+    fn a_just_asked_question_holds_alerts_but_an_old_or_unspoken_one_does_not() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        assert!(!asked_within(Duration::from_secs(45)));
+        set(Offer::ClearTimetable, false);
+        assert!(!asked_within(Duration::from_secs(45)), "not spoken yet");
+        arm();
+        assert!(asked_within(Duration::from_secs(45)));
+        assert!(!asked_within(Duration::ZERO), "asked a moment ago is outside a zero window");
+        clear();
+        assert!(!asked_within(Duration::from_secs(45)));
     }
 
     #[test]
@@ -721,5 +859,51 @@ mod tests {
         // Second take returns None; a second "yes" finds nothing waiting
         assert_eq!(take(), None);
         assert!(peek().is_none());
+    }
+
+    /// The ways a person answers "Shall I bring back your last session?" (corpus: the owner's examples, polite and short forms,
+    /// Hinglish, the action itself). Anything that is a different request must stay `Other`.
+    #[test]
+    fn the_reopen_question_understands_a_wide_range_of_answers() {
+        let off = Offer::ReopenSession;
+        let yes = [
+            "yes", "yes sir", "yes please", "yeah", "yep", "yup", "ya", "yea", "sure", "sure thing", "ok", "okay", "ok sir", "okay sir",
+            "do it", "do it sir", "please do it", "go ahead", "go ahead sir", "go for it", "let's do it", "lets do it", "alright", "all right",
+            "absolutely", "definitely", "certainly", "of course", "sounds good", "make it so", "why not", "fine do it", "carry on",
+            "haan", "haan karo", "han", "yes do it", "yes go ahead", "yeah sure", "yeah okay", "Nexus yes", "yes Nexus", "affirmative",
+            "reopen them", "open them", "open them all", "open everything", "bring them back", "bring everything back", "restore them",
+            "yes reopen them", "yes open them", "ok open them", "pick up where I left off", "reopen everything", "open all of them",
+            "that would be great", "kar do", "chalo", "haan kar do",
+        ];
+        let mut bad: Vec<String> = Vec::new();
+        for t in yes {
+            if classify_for(&off, t) != Reply::Yes {
+                bad.push(format!("yes: {t} -> {:?}", classify_for(&off, t)));
+            }
+        }
+        let no = [
+            "no", "no sir", "no thanks", "no thank you", "nope", "nah", "not now", "not today", "later", "maybe later", "skip", "skip it",
+            "cancel", "never mind", "nevermind", "don't", "don't do it", "do not", "no don't open them", "stay closed", "leave them", "leave it",
+            "leave it closed", "no need", "i'm good", "it's fine", "i'm fine", "im fine", "i'm fine thanks", "not really", "absolutely not", "of course not", "definitely not",
+            "nahi", "nahi karo", "rehne do", "mat karo", "no leave it", "not right now",
+        ];
+        for t in no {
+            if !matches!(classify_for(&off, t), Reply::No | Reply::Later) {
+                bad.push(format!("no: {t} -> {:?}", classify_for(&off, t)));
+            }
+        }
+        // other requests and chatter are not answers (they must reach the normal command path)
+        let other = [
+            "open chrome", "what time is it", "play some music", "stop the music", "good night", "open youtube and play lofi", "send a message to mom",
+            "how is the weather", "resume", "continue", "start", "begin", "tell me a joke", "what's on my calendar",
+        ];
+        for t in other {
+            if classify_for(&off, t) != Reply::Other {
+                bad.push(format!("other: {t} -> {:?}", classify_for(&off, t)));
+            }
+        }
+        assert!(bad.is_empty(), "misread answers:
+{}", bad.join("
+"));
     }
 }

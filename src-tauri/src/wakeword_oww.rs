@@ -60,6 +60,12 @@ pub fn run<R: Runtime>(_app: AppHandle<R>) -> Result<(), String> {
 pub fn set_meeting_state(_state: std::sync::Arc<crate::meeting_detect::MeetingState>) {}
 
 #[cfg(feature = "mock-wake")]
+pub fn sync_barge_in_no_wake<R: Runtime>(_app: &AppHandle<R>) {}
+
+#[cfg(feature = "mock-wake")]
+pub fn reset_barge_gate() {}
+
+#[cfg(feature = "mock-wake")]
 pub(crate) fn clear_tts_playing() {}
 
 // `pub(crate)`: the offline evaluator (`voice_eval.rs`) drives the REAL engine.
@@ -897,6 +903,15 @@ pub(crate) mod engine {
             nexus_model_path: &Path,
             _app_data_dir: PathBuf,
         ) -> anyhow::Result<Self> {
+            let profile = crate::acoustic_profile::AcousticProfile::load_or_default(Some(oww_dir));
+            Self::with_acoustic_profile(oww_dir, nexus_model_path, profile)
+        }
+
+        pub(crate) fn with_acoustic_profile(
+            oww_dir: &Path,
+            nexus_model_path: &Path,
+            profile: crate::acoustic_profile::AcousticProfile,
+        ) -> anyhow::Result<Self> {
             let oww_dir = oww_dir.to_path_buf();
             tracing::info!("Loading openWakeWord classifier: {}", nexus_model_path.display());
             let classifier = load_onnx_model(nexus_model_path)?;
@@ -906,7 +921,6 @@ pub(crate) mod engine {
 
 
 
-            let profile = crate::acoustic_profile::AcousticProfile::load_or_default(Some(&oww_dir));
             let threshold = profile.kws_threshold;
             tracing::info!(
                 "openWakeWord KWS engine initialized \
@@ -1526,7 +1540,7 @@ pub(crate) mod engine {
             // Bit-exact-zero streak: quiet rooms produce nonzero floor noise,
             // so exact 0.0 means driver-level silence (dropout/mute), not quiet.
             // This is the Meet-parity discriminator (content vs terminal).
-            if rms == 0.0 {
+            if super::is_digital_silence(rms) {
                 super::EXACT_ZERO_CBS.fetch_add(1, Ordering::Relaxed);
             } else {
                 super::EXACT_ZERO_CBS.store(0, Ordering::Relaxed);
@@ -1602,6 +1616,9 @@ pub(crate) mod engine {
             st.carry.drain(0..consumed);
             st.frac = pos - consumed as f64;
         }
+        // Test hook (debug builds only, and only when NEXUS_FAKE_MIC_DIR is set): queued test speech replaces these samples.
+        #[cfg(debug_assertions)]
+        crate::debug_mic::overlay(&mut produced);
 
         // 3. Feed 1280-sample chunks to KWS engine
         //    Check meeting/privacy state — if suppressed, drain audio but
@@ -1653,6 +1670,8 @@ pub(crate) mod engine {
                         let mut cap = super::STT_CAPTURE_BUFFER.lock();
                         cap.extend(chunk.iter().copied());
                     }
+                    // Live captions: the same samples the batch STT will see. An atomic read when off; never waits.
+                    crate::stt_stream::feed(&chunk);
 
                     // RMS-based VAD on this 1280-sample (80ms) chunk.
                     // Hysteresis: high threshold to START speech (rejects
@@ -1664,17 +1683,11 @@ pub(crate) mod engine {
                     };
 
                     // ── UI level meter ───────────────────────────────
-                    // Feed speech-synced visuals (ghost waves). Every 2nd
-                    // 80ms chunk ≈ 6 Hz — smooth for bars, cheap for the
-                    // bridge. try_send never blocks the audio callback.
-                    {
-                        static LEVEL_DIVIDER: std::sync::atomic::AtomicU32 =
-                            std::sync::atomic::AtomicU32::new(0);
-                        if LEVEL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
-                            if let Some(tx) = super::LEVEL_TX.get() {
-                                let _ = tx.try_send(super::level_from_rms(rms));
-                            }
-                        }
+                    // Feed speech-synced visuals (the listening orb, ghost waves). Every 80ms chunk
+                    // (≈12 Hz) so the orb follows the voice closely; the forwarder drops unchanged
+                    // values. try_send never blocks the audio callback.
+                    if let Some(tx) = super::LEVEL_TX.get() {
+                        let _ = tx.try_send(super::level_from_rms(rms));
                     }
 
                     // Neural VAD (vadSilero) when loaded, else the noise-floor-aware energy hysteresis
@@ -1683,6 +1696,16 @@ pub(crate) mod engine {
                     // the endpoint.
                     if crate::wake_cue::window_active_now() {
                         super::capture_vad_apply(false, false);
+                    } else if super::barge_capture_over_tts() {
+                        // Barge capture while NEXUS still speaks (ducked): the VAD would call our own echo
+                        // speech forever. Only energy clearly above the expected echo counts as the owner.
+                        let duck_gain = if crate::tts::is_ducked() { 0.25 } else { 1.0 };
+                        let v = super::ECHO_GATE.lock().is_voice_chunk(
+                            rms,
+                            crate::speech_sync::reference_level_now(),
+                            duck_gain,
+                        );
+                        super::capture_vad_apply(v, v);
                     } else if let Some(p) = super::silero_chunk_prob(&chunk) {
                         let (cont_voice, start_voice) = super::chunk_voice_flags(rms, Some(p));
                         super::capture_vad_apply(cont_voice, start_voice);
@@ -1728,6 +1751,13 @@ pub(crate) mod engine {
 
                     if should_stop {
                         super::STT_CAPTURING.store(false, Ordering::Relaxed);
+                        crate::stt_stream::end();
+                        super::STT_NO_SPEECH_LIMIT_OVERRIDE.store(0, Ordering::Relaxed);
+                        if speech_detected {
+                            let now_ms = super::mono_ms_nonzero();
+                            let silence_ms = (silence as u64).saturating_mul(80);
+                            super::LAST_SPEECH_END_MS.store(now_ms.saturating_sub(silence_ms), Ordering::Relaxed);
+                        }
                         // Settle the UI meter: one final 0 so waves rest
                         // instead of freezing mid-speech.
                         if let Some(tx) = super::LEVEL_TX.get() {
@@ -1866,36 +1896,70 @@ pub(crate) mod engine {
                         })
                         .unwrap_or(false);
                     if tts_only {
-                        let sum_sq: f32 =
-                            chunk.iter().map(|s| s * s).sum();
-                        let chunk_rms =
-                            (sum_sq / chunk.len().max(1) as f32).sqrt();
-                        if chunk_rms > super::BARGE_RMS_FLOOR {
-                            super::BARGE_SUSTAINED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                        if !super::BARGE_IN_NO_WAKE.load(Ordering::Relaxed) {
+                            let sum_sq: f32 =
+                                chunk.iter().map(|s| s * s).sum();
+                            let chunk_rms =
+                                (sum_sq / chunk.len().max(1) as f32).sqrt();
+                            if chunk_rms > super::BARGE_RMS_FLOOR {
+                                super::BARGE_SUSTAINED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                super::BARGE_SUSTAINED_CHUNKS.store(0, Ordering::Relaxed);
+                            }
+                            let sustained =
+                                super::BARGE_SUSTAINED_CHUNKS.load(Ordering::Relaxed);
+                            if super::should_barge_attempt(tts_only, sustained)
+                                && !super::BARGE_ATTEMPTED.swap(true, Ordering::SeqCst)
+                            {
+                                tracing::info!(
+                                    "barge-in: sustained speech during TTS ({} chunks) — one exact-only verify",
+                                    sustained
+                                );
+                                let audio: Vec<f32> = super::VERIFY_RING
+                                    .lock()
+                                    .iter()
+                                    .copied()
+                                    .collect();
+                                let _ = wake_tx.send(super::WakeCandidate {
+                                    audio,
+                                    prob: 0.0,
+                                    verified: false,
+                                    // No wake word was heard: nothing to seed from.
+                                    ring_end: 0,
+                                });
+                            }
                         } else {
-                            super::BARGE_SUSTAINED_CHUNKS.store(0, Ordering::Relaxed);
-                        }
-                        let sustained =
-                            super::BARGE_SUSTAINED_CHUNKS.load(Ordering::Relaxed);
-                        if super::should_barge_attempt(tts_only, sustained)
-                            && !super::BARGE_ATTEMPTED.swap(true, Ordering::SeqCst)
-                        {
-                            tracing::info!(
-                                "barge-in: sustained speech during TTS ({} chunks) — one exact-only verify",
-                                sustained
-                            );
-                            let audio: Vec<f32> = super::VERIFY_RING
-                                .lock()
-                                .iter()
-                                .copied()
-                                .collect();
-                            let _ = wake_tx.send(super::WakeCandidate {
-                                audio,
-                                prob: 0.0,
-                                verified: false,
-                                // No wake word was heard: nothing to seed from.
-                                ring_end: 0,
-                            });
+                            let sum_sq: f32 =
+                                chunk.iter().map(|s| s * s).sum();
+                            let chunk_rms =
+                                (sum_sq / chunk.len().max(1) as f32).sqrt();
+                            let ref_level = crate::speech_sync::reference_level_now();
+                            let fired = super::ECHO_GATE.lock().update(chunk_rms, ref_level);
+                            if fired {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as u64;
+                                let last = super::BARGE_LAST_ATTEMPT_MS.load(Ordering::Relaxed);
+                                if now_ms.saturating_sub(last) >= 1500 {
+                                    super::BARGE_LAST_ATTEMPT_MS.store(now_ms, Ordering::Relaxed);
+                                    let ratio = super::ECHO_GATE.lock().ratio_ema;
+                                    tracing::info!(
+                                        "[TURN] barge onset ref={} ratio={:.3}",
+                                        match ref_level {
+                                            Some(r) => format!("{:.3}", r),
+                                            None => "none".into(),
+                                        },
+                                        ratio
+                                    );
+                                    crate::tts::duck(true);
+                                    if let Some(tx) = super::BARGE_TX.get() {
+                                        let _ = tx.try_send(());
+                                    }
+                                    let ring_end = super::RING_TOTAL.load(Ordering::Relaxed);
+                                    super::start_stt_capture_barge(ring_end);
+                                }
+                            }
                         }
                     }
                     continue;
@@ -1905,6 +1969,7 @@ pub(crate) mod engine {
                 // re-arms exactly one attempt.
                 super::BARGE_SUSTAINED_CHUNKS.store(0, Ordering::Relaxed);
                 super::BARGE_ATTEMPTED.store(false, Ordering::Relaxed);
+                super::ECHO_GATE.lock().reset();
 
                 // Post-TTS Mute Gate: drop audio chunks for 2000ms after TTS
                 // finishes to allow room acoustics, DAC output buffers, and
@@ -2455,11 +2520,49 @@ static WAKE_ENGINE_GLOBAL: once_cell::sync::Lazy<parking_lot::Mutex<Option<std::
 /// thread can monitor without accessing function-local statics.
 static CALLBACK_COUNT_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_NONSILENT_FOR_RECOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Number of microphone callbacks so far (read-only; used by the locked-screen probe, plan 193 L0).
+pub(crate) fn mic_callback_count() -> u64 {
+    CALLBACK_COUNT_GLOBAL.load(std::sync::atomic::Ordering::Relaxed)
+}
 static LAST_CALLBACK_FOR_RECOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tracks how many times the silence-recovery has restarted the stream.
 /// Used to rate-limit restarts and log the count for debugging.
 static RECOVERY_RESTART_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub static BARGE_IN_NO_WAKE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+#[cfg(not(feature = "mock-wake"))]
+static ECHO_GATE: parking_lot::Mutex<crate::barge_gate::EchoGate> =
+    parking_lot::Mutex::new(crate::barge_gate::EchoGate::new());
+#[cfg(not(feature = "mock-wake"))]
+static BARGE_LAST_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static BARGE_TX: once_cell::sync::OnceCell<std::sync::mpsc::SyncSender<()>> =
+    once_cell::sync::OnceCell::new();
+
+#[cfg(not(feature = "mock-wake"))]
+pub fn sync_barge_in_no_wake<R: Runtime>(app: &AppHandle<R>) {
+    BARGE_IN_NO_WAKE.store(
+        crate::commands::read_barge_in_no_wake(app),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// True while a barge capture (speech over NEXUS) is open and NEXUS is still speaking.
+#[cfg(not(feature = "mock-wake"))]
+fn barge_capture_over_tts() -> bool {
+    crate::directed::current_capture_origin() == crate::directed::Origin::Barge
+        && MEETING_STATE
+            .get()
+            .map(|s| s.tts_playing.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false)
+}
+
+#[cfg(not(feature = "mock-wake"))]
+pub fn reset_barge_gate() {
+    ECHO_GATE.lock().reset();
+}
 
 /// Barge-in attempt state (v4): sustained speech while TTS-muted may be the
 /// user interrupting. One exact-only verify per TTS session (cooldown via
@@ -2559,6 +2662,13 @@ pub fn classify_stream_health(
         return StreamHealth::Suspect;
     }
     StreamHealth::Quiet
+}
+
+/// Digital silence: far below any real room (a live mic idles around 5e-5 here, measured 2026-11-04) so only a dead or
+/// muted driver produces it. Not `== 0.0`: the Intel SST driver sprinkles values like 1e-9 into a dead stream, which reset
+/// the streak and kept the recovery from ever firing (the wake word stayed deaf for 500+ s).
+pub fn is_digital_silence(rms: f32) -> bool {
+    rms < 1.0e-6
 }
 
 /// Consecutive bit-exact-zero callbacks (rms == 0.0f32 exactly).
@@ -2714,7 +2824,7 @@ pub(crate) fn is_duplicate_capture_start(
 }
 
 /// UI level meter channel: the real-time audio callback `try_send`s one
-/// f32 per ~2 chunks (≈6 Hz) while capturing; a dedicated forwarder
+/// f32 per chunk (≈12 Hz) while capturing; a dedicated forwarder
 /// thread (spawned in `run()`, owns an AppHandle) drains-to-latest and
 /// emits `audio:level`. Bounded sync_channel(4): try_send never blocks
 /// the audio callback, and a full channel drops (the forwarder is behind
@@ -2935,6 +3045,50 @@ static STT_CAPTURE_TX: OnceCell<std::sync::mpsc::Sender<(u64, TurnStats, Vec<f32
 static ACTIVE_CAPTURE_ATTEMPT: once_cell::sync::Lazy<parking_lot::Mutex<Option<(u64, crate::capture_audit::Attempt)>>> =
     once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
 
+#[cfg(not(feature = "mock-wake"))]
+struct HeldTurn {
+    final_payload: SttTranscript,
+    raw_admin: bool,
+    buffer: Vec<f32>,
+    diagnostic_samples: Vec<i16>,
+    stats: TurnStats,
+    session: u64,
+    extension_session: u64,
+    audit: crate::capture_audit::Attempt,
+    ends_at: u64,
+    speech_end_ms: u64,
+    stt_failed: bool,
+}
+
+#[cfg(not(feature = "mock-wake"))]
+static HELD_TURN: once_cell::sync::Lazy<parking_lot::Mutex<Option<HeldTurn>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+
+#[cfg(not(feature = "mock-wake"))]
+static STT_NO_SPEECH_LIMIT_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(not(feature = "mock-wake"))]
+static LAST_SPEECH_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(feature = "mock-wake"))]
+pub(crate) fn clear_held_turn() {
+    if let Some(mut held) = HELD_TURN.lock().take() {
+        held.audit.finish(crate::capture_audit::Outcome::Cancelled);
+    }
+    STT_NO_SPEECH_LIMIT_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(feature = "mock-wake"))]
+pub(crate) fn set_no_speech_limit_override(chunks: u32) {
+    STT_NO_SPEECH_LIMIT_OVERRIDE.store(chunks, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "mock-wake")]
+pub(crate) fn clear_held_turn() {}
+
+#[cfg(feature = "mock-wake")]
+pub(crate) fn set_no_speech_limit_override(_chunks: u32) {}
+
 /// Capture session generation. Incremented by each accepted start and abort so the
 /// STT receiver thread can drop buffers that were already in flight when a
 /// second Ctrl+Space press cancelled the turn (Gap 3: without this, the
@@ -2997,6 +3151,21 @@ const STT_MAX_CHUNKS: u32 = 125;
 /// speech" — only the 8s no-speech timeout can stop it.
 const STT_MIN_VOICED_CHUNKS: u32 = 3;
 
+#[cfg(not(feature = "mock-wake"))]
+fn effective_no_speech_limit() -> u32 {
+    let ov = STT_NO_SPEECH_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if ov > 0 {
+        ov
+    } else {
+        STT_NO_SPEECH_CHUNK_LIMIT
+    }
+}
+
+#[cfg(feature = "mock-wake")]
+fn effective_no_speech_limit() -> u32 {
+    STT_NO_SPEECH_CHUNK_LIMIT
+}
+
 /// Pure endpoint predicate (unit-tested): stop the capture when a CONFIRMED
 /// turn (enough voiced chunks) goes silent, on max duration, or on the
 /// no-speech timeout. `voiced < MIN` means no turn started — never cut.
@@ -3007,9 +3176,27 @@ fn should_stop_capture(
     silence_limit: u32,
     total: u32,
 ) -> bool {
+    should_stop_capture_with_limit(
+        speech_detected,
+        voiced,
+        silence,
+        silence_limit,
+        total,
+        effective_no_speech_limit(),
+    )
+}
+
+pub(crate) fn should_stop_capture_with_limit(
+    speech_detected: bool,
+    voiced: u32,
+    silence: u32,
+    silence_limit: u32,
+    total: u32,
+    no_speech_limit: u32,
+) -> bool {
     (speech_detected && voiced >= STT_MIN_VOICED_CHUNKS && silence >= silence_limit)
         || total >= STT_MAX_CHUNKS
-        || (!speech_detected && total >= STT_NO_SPEECH_CHUNK_LIMIT)
+        || (!speech_detected && total >= no_speech_limit)
 }
 
 /// Phantom-capture guard (unit-tested): true when a buffer holds too little
@@ -3105,11 +3292,29 @@ pub fn endpoint_reason(
     silence_limit: u32,
     total: u32,
 ) -> &'static str {
+    endpoint_reason_with_limit(
+        speech_detected,
+        voiced,
+        silence,
+        silence_limit,
+        total,
+        effective_no_speech_limit(),
+    )
+}
+
+pub(crate) fn endpoint_reason_with_limit(
+    speech_detected: bool,
+    voiced: u32,
+    silence: u32,
+    silence_limit: u32,
+    total: u32,
+    no_speech_limit: u32,
+) -> &'static str {
     if speech_detected && voiced >= STT_MIN_VOICED_CHUNKS && silence >= silence_limit {
         "silence_end"
     } else if total >= STT_MAX_CHUNKS {
         "max_duration"
-    } else if !speech_detected && total >= STT_NO_SPEECH_CHUNK_LIMIT {
+    } else if !speech_detected && total >= no_speech_limit {
         "no_speech"
     } else {
         "unknown"
@@ -3251,6 +3456,11 @@ fn start_stt_capture_inner(origin: crate::directed::Origin, seed: Option<(Vec<f3
         samples.len()
     });
     STT_CAPTURING.store(true, std::sync::atomic::Ordering::Release);
+    crate::stt_stream::begin(); // live captions: the dispatcher decides (setting, privacy, meeting, Ghost, own voice)
+    if let Some((samples, _)) = &seed {
+        // the words already spoken after the detection point are in the command audio, so they belong in the caption too
+        crate::stt_stream::feed(samples);
+    }
     match seeded {
         Some(n) => tracing::info!(
             "stt-capture: started (session={session}, seeded {n} samples = {}ms after the detection point)",
@@ -3263,6 +3473,9 @@ fn start_stt_capture_inner(origin: crate::directed::Origin, seed: Option<(Vec<f3
 /// Mock builds have no audio path.
 #[cfg(feature = "mock-wake")]
 pub fn start_stt_capture_seeded(_offset_ms: i32, _ring_end: u64) {}
+
+#[cfg(feature = "mock-wake")]
+pub fn start_stt_capture_barge(_ring_end: u64) {}
 
 /// Which slice of the verify ring a capture seed uses. Pure (unit-tested).
 ///
@@ -3312,6 +3525,26 @@ pub fn start_stt_capture_seeded(offset_ms: i32, ring_end: u64) {
         None => Vec::new(),
     };
     start_stt_capture_inner(crate::directed::Origin::Direct, Some((seed, total_now)));
+    drop(ring);
+}
+
+/// Like [`start_stt_capture_seeded`], but begins 480 ms before `ring_end` (the onset window)
+/// and marks the capture with [`crate::directed::Origin::Barge`].
+#[cfg(not(feature = "mock-wake"))]
+pub fn start_stt_capture_barge(ring_end: u64) {
+    use std::sync::atomic::Ordering;
+    let ring = VERIFY_RING.lock();
+    let total_now = RING_TOTAL.load(Ordering::SeqCst);
+    let offset = -480 * 16;
+    let seed: Vec<f32> = match seed_slice(total_now, ring.len(), ring_end, offset) {
+        Some((start, count)) => ring.iter().skip(start).take(count).copied().collect(),
+        None => {
+            let count = (480 * 16).min(ring.len());
+            let start = ring.len().saturating_sub(count);
+            ring.iter().skip(start).take(count).copied().collect()
+        }
+    };
+    start_stt_capture_inner(crate::directed::Origin::Barge, Some((seed, total_now)));
     drop(ring);
 }
 
@@ -3467,8 +3700,10 @@ pub fn abort_stt_capture() -> SttAbortResult {
     use std::sync::atomic::Ordering;
     let mut active_capture = ACTIVE_CAPTURE_ATTEMPT.lock();
     advance_capture_session(&CAPTURE_SESSION_ID);
+    clear_held_turn();
     crate::admin_privilege::invalidate_captured_turns();
     let was_capturing = STT_CAPTURING.swap(false, Ordering::SeqCst);
+    crate::stt_stream::end();
     let voiced = STT_VOICED_CHUNKS.load(Ordering::Relaxed);
     let total = STT_TOTAL_CHUNKS.load(Ordering::Relaxed);
     // 80ms chunks (1280 samples @ 16kHz).
@@ -3618,6 +3853,7 @@ pub(crate) fn clear_tts_playing() {
 
 #[cfg(not(feature = "mock-wake"))]
 pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    sync_barge_in_no_wake(&app);
     crate::capture_audit::initialize();
     use tauri::{Emitter, Manager};
     use std::time::Instant;
@@ -3991,6 +4227,18 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
         })
         .ok();
 
+    let (barge_tx, barge_rx) = std::sync::mpsc::sync_channel::<()>(4);
+    let _ = BARGE_TX.set(barge_tx);
+    let app_for_barge = app.clone();
+    std::thread::Builder::new()
+        .name("barge-duck-fwd".into())
+        .spawn(move || {
+            while let Ok(()) = barge_rx.recv() {
+                let _ = app_for_barge.emit("barge:duck", serde_json::json!({}));
+            }
+        })
+        .ok();
+
     // Spawn the STT receiver thread — it has access to the AppHandle and
     // handles transcription + event emission.
     let app_for_stt = app.clone();
@@ -4008,6 +4256,11 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                 }
             };
 
+            let barge_resume = |app: &AppHandle<R>| {
+                crate::tts::duck(false);
+                let _ = app.emit("barge:resume", serde_json::json!({}));
+            };
+
             while let Ok((session, mut stats, buffer, mut audit)) = stt_rx.recv() {
                 use crate::capture_audit::Outcome;
                 audit.stage("received");
@@ -4020,6 +4273,7 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     session,
                     CAPTURE_SESSION_ID.load(std::sync::atomic::Ordering::Relaxed),
                 ) {
+                    clear_held_turn();
                     tracing::info!(
                         "stt-capture: dropping stale-session buffer (taken={}, current={})",
                         session,
@@ -4031,7 +4285,73 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
                     continue;
                 }
+
+                let (buffer, extended) = {
+                    let mut held_guard = HELD_TURN.lock();
+                    if let Some(held) = held_guard.as_ref() {
+                        if held.extension_session == session {
+                            if let Some(held) = held_guard.take() {
+                                if stats.voiced_chunks >= STT_MIN_VOICED_CHUNKS {
+                                    let resumed_after_ms = mono_ms_nonzero().saturating_sub(held.speech_end_ms);
+                                    tracing::info!("[TURN] hold resumed +{}ms", resumed_after_ms);
+                                    let mut combined = held.buffer;
+                                    combined.extend(buffer);
+                                    audit.stage("held_resumed");
+                                    (combined, true)
+                                } else {
+                                    tracing::info!("[TURN] hold expired -> proceed");
+                                    tracing::debug!("held turn reached ends_at={}", held.ends_at);
+                                    if !held.final_payload.text.is_empty() {
+                                        if held.raw_admin {
+                                            crate::admin_privilege::register_captured_turn(held.session, &held.final_payload.text);
+                                        }
+                                        if let Ok(v) = serde_json::to_value(&held.final_payload) {
+                                            crate::stage::stash_transcript_if_not_ready(v);
+                                        }
+                                    }
+                                    crate::stt_diagnostics::save_capture(
+                                        &app_for_stt,
+                                        held.session,
+                                        &held.diagnostic_samples,
+                                        &held.final_payload.raw_text,
+                                        &held.stats,
+                                    );
+                                    let delivered = app_for_stt.emit("stt:transcript", &held.final_payload).is_ok();
+                                    let outcome = if !delivered {
+                                        Outcome::DeliveryFailed
+                                    } else if held.stt_failed {
+                                        Outcome::SttError
+                                    } else if held.stats.filter != "none" {
+                                        Outcome::Filtered
+                                    } else if held.final_payload.text.is_empty() {
+                                        Outcome::EmptyTranscript
+                                    } else {
+                                        Outcome::Delivered
+                                    };
+                                    let mut old_audit = held.audit;
+                                    old_audit.finish(outcome);
+                                    crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &held.stats);
+                                    audit.finish(Outcome::Superseded);
+                                    continue;
+                                }
+                            } else {
+                                (buffer, false)
+                            }
+                        } else {
+                            (buffer, false)
+                        }
+                    } else {
+                        (buffer, false)
+                    }
+                };
                 if buffer.is_empty() {
+                    if crate::directed::last_turn_origin() == crate::directed::Origin::Barge {
+                        audit.finish(Outcome::EmptyBuffer);
+                        stats.endpoint = "empty_buffer";
+                        crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                        barge_resume(&app_for_stt);
+                        continue;
+                    }
                     audit.finish(Outcome::EmptyBuffer);
                     tracing::warn!("stt-capture: empty buffer received");
                     crate::commands::emit_logged(&app_for_stt, "stt:transcript", "");
@@ -4046,6 +4366,18 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                 // brain, e.g. a phantom "Architect" window). "" flows into
                 // the normal retry prompt, never into an action.
                 if is_phantom_capture(&buffer) {
+                    if crate::directed::last_turn_origin() == crate::directed::Origin::Barge {
+                        audit.finish(Outcome::Phantom);
+                        stats.filter = "phantom";
+                        stats.stt_path = "skipped";
+                        let diagnostic_samples: Vec<i16> = buffer.iter()
+                            .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
+                        crate::stt_diagnostics::save_capture(&app_for_stt, session, &diagnostic_samples, "", &stats);
+                        crate::stt_diagnostics::update_decision(&app_for_stt, session, "", "none", "phantom_drop");
+                        crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                        barge_resume(&app_for_stt);
+                        continue;
+                    }
                     audit.finish(Outcome::Phantom);
                     tracing::info!(
                         "stt-capture: phantom capture ({} samples, <{} voiced chunks) — skipping Groq",
@@ -4107,6 +4439,20 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     || (crate::commands::read_speaker_verification(&app_for_stt)
                         && ownership != crate::voice_profile::TurnOwnership::Verified)
                 {
+                    if crate::directed::last_turn_origin() == crate::directed::Origin::Barge {
+                        tracing::info!(
+                            "stt-capture: non-owner barge audio (score {:.3}) — ambient drop, no transcription",
+                            owner_score
+                        );
+                        stats.stt_path = "owner_hold";
+                        stats.filter = "non_owner";
+                        audit.finish(Outcome::OwnerHold);
+                        crate::stt_diagnostics::save_capture(&app_for_stt, session, &samples, "", &stats);
+                        crate::stt_diagnostics::update_decision(&app_for_stt, session, "", "none", "ambient_drop");
+                        crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                        barge_resume(&app_for_stt);
+                        continue;
+                    }
                     tracing::info!(
                         "stt-capture: non-owner audio (score {:.3}) — ambient drop, no transcription",
                         owner_score
@@ -4134,6 +4480,9 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     continue;
                 }
 
+                // From here until the orchestrator installs a request nothing else says "busy": mark the gap so
+                // Ctrl+Space cancels this turn and does not call NEXUS a second time.
+                crate::turn_pending::mark(session);
                 tracing::info!(
                     "stt-capture: {} samples ({}ms audio), starting transcription",
                     samples.len(),
@@ -4155,10 +4504,20 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     .await;
 
                     let stt_failed = transcript.is_err();
+                    if stt_failed && crate::directed::last_turn_origin() == crate::directed::Origin::Barge {
+                        stats.stt_path = "stt_error";
+                        stats.filter = "stt_error";
+                        audit.finish(Outcome::SttError);
+                        crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                        barge_resume(&app_for_stt);
+                        return;
+                    }
                     let mut raw_text = transcript.unwrap_or_default();
                     // The user only said the assistant's name while a turn was already open: ignore it (no reply,
                     // no "what is Nexus" answer). It reaches the frontend as a silent miss, which re-opens the mic.
-                    let name_only = !raw_text.is_empty() && crate::wake_names::is_name_only(&raw_text);
+                    let name_only = !raw_text.is_empty()
+                        && crate::directed::last_turn_origin() != crate::directed::Origin::Barge
+                        && crate::wake_names::is_name_only(&raw_text);
                     if name_only {
                         tracing::info!("stt-capture: transcript '{}' is only the assistant's name — ignored", raw_text);
                         raw_text.clear();
@@ -4183,6 +4542,37 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     let raw_admin = crate::admin_privilege::parse_command(&raw_text).is_some();
                     let normalized = crate::intent_parser::normalize_phonetic_mishearings(&raw_text);
                     let text = if raw_admin || normalized.is_empty() { raw_text.clone() } else { normalized };
+
+                    if crate::directed::last_turn_origin() == crate::directed::Origin::Barge {
+                        let action = crate::barge_classify::classify(&text, &crate::directed::recent_spoken_snapshot());
+                        tracing::info!("[TURN] barge classify=\"{}\" -> {:?}", text, action);
+                        match action {
+                            crate::barge_classify::BargeAction::Resume => {
+                                stats.filter = "barge_resume";
+                                stats.stt_path = crate::stt::last_stt_path_str();
+                                crate::stt_diagnostics::save_capture(&app_for_stt, session, &samples, &raw_text, &stats);
+                                audit.finish(Outcome::Filtered);
+                                crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                                barge_resume(&app_for_stt);
+                                return;
+                            }
+                            crate::barge_classify::BargeAction::StopOnly => {
+                                crate::orchestrator::request_barge_in("barge-stop");
+                                crate::tts::duck(false);
+                                let _ = app_for_stt.emit("tts:stop", ());
+                                stats.filter = "barge_stop";
+                                stats.stt_path = crate::stt::last_stt_path_str();
+                                crate::stt_diagnostics::save_capture(&app_for_stt, session, &samples, &raw_text, &stats);
+                                audit.finish(Outcome::Delivered);
+                                crate::commands::emit_logged(&app_for_stt, "stt:turn_stats", &stats);
+                                return;
+                            }
+                            crate::barge_classify::BargeAction::StopAndRoute => {
+                                crate::orchestrator::request_barge_in("barge");
+                                crate::tts::duck(false);
+                            }
+                        }
+                    }
                     // A waiting question owns a bare "yes" / "no": hand it to the orchestrator unparsed, or the
                     // greeting parser would answer it as chat and the question would never see it.
                     let parsed = if crate::intent_parser::answers_a_pending_offer(&text) {
@@ -4206,6 +4596,62 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                         intent_label,
                         pre_parsed,
                     };
+
+                    let hold_ms = crate::commands::read_turn_hold_ms(&app_for_stt);
+                    let ghost_active = crate::ghost::session_active();
+                    let origin = crate::directed::last_turn_origin();
+                    let verdict = crate::turn_complete::verdict(&final_payload.text);
+                    let speech_end_ms = LAST_SPEECH_END_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    let now_ms = mono_ms_nonzero();
+                    let ms_since_speech_end = now_ms.saturating_sub(speech_end_ms);
+
+                    if crate::turn_complete::may_hold(
+                        hold_ms,
+                        ghost_active,
+                        origin,
+                        extended,
+                        verdict,
+                        ms_since_speech_end,
+                    ) {
+                        let wait_ms = (hold_ms as u64).saturating_sub(ms_since_speech_end);
+                        tracing::info!("[TURN] hold start text=\"{}\" wait_ms={}", final_payload.text, wait_ms);
+                        let remaining_chunks = crate::turn_complete::remaining_hold_chunks(hold_ms, ms_since_speech_end);
+                        STT_NO_SPEECH_LIMIT_OVERRIDE.store(remaining_chunks, std::sync::atomic::Ordering::SeqCst);
+
+                        *HELD_TURN.lock() = Some(HeldTurn {
+                            final_payload,
+                            raw_admin,
+                            buffer: buffer.clone(),
+                            diagnostic_samples: samples.clone(),
+                            stats: stats.clone(),
+                            session,
+                            extension_session: 0,
+                            audit,
+                            ends_at: now_ms + wait_ms,
+                            speech_end_ms,
+                            stt_failed,
+                        });
+
+                        crate::commands::emit_logged(
+                            &app_for_stt,
+                            "orchestrator:event",
+                            &crate::orchestrator::OrchestratorEvent::State {
+                                state: crate::orchestrator::OrchestratorState::Listening,
+                                request_id: String::new(),
+                            },
+                        );
+
+                        // Release the delivery barrier BEFORE opening the next capture: starting a capture takes the same
+                        // non-reentrant lock, so holding it here froze this thread, then the hotkey thread (the UI
+                        // thread), then the whole app ("not responding"; 2026-11-07 and 2026-11-08 logs).
+                        drop(_delivery);
+                        start_stt_capture_with_origin(crate::directed::Origin::Direct);
+                        let ext_session = CAPTURE_SESSION_ID.load(std::sync::atomic::Ordering::SeqCst);
+                        if let Some(held) = HELD_TURN.lock().as_mut() {
+                            held.extension_session = ext_session;
+                        }
+                        return;
+                    }
                     if !final_payload.text.is_empty() {
                         if raw_admin {
                             crate::admin_privilege::register_captured_turn(session, &final_payload.text);
@@ -4220,6 +4666,10 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
                     // Unlike a routing/action success, this only proves the
                     // native event emit completed. A missing frontend still
                     // remains visible as delivered without dispatch entry.
+                    if final_payload.text.is_empty() {
+                        // No words: no request will follow, so the turn is no longer "on its way".
+                        crate::turn_pending::clear();
+                    }
                     let delivered = app_for_stt.emit("stt:transcript", &final_payload).is_ok();
                     let outcome = if !delivered { Outcome::DeliveryFailed }
                         else if stt_failed { Outcome::SttError }
@@ -4360,6 +4810,7 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
             continue;
         }
 
+        clear_held_turn();
         // ── Alexa-style barge-in: a wake that fires while TTS is
         // playing must cut speech FIRST (single choke point, same as
         // the hotkey branch) — otherwise the old reply talks over the
@@ -4481,6 +4932,20 @@ pub(crate) fn enrollment_embeddings(resource_dir: &std::path::Path, clips: &[Vec
         extract_speaker_embedding(&mut features, clip)
             .ok_or_else(|| anyhow::anyhow!("Could not extract speaker embedding for clip {}", index + 1))
     }).collect()
+}
+
+/// One embedding per clip, `None` where a clip yields none (offline speaker probe; same path as Voice Lock).
+#[cfg(not(feature = "mock-wake"))]
+pub(crate) fn speaker_embeddings_each(resource_dir: &std::path::Path, clips: &[Vec<f32>]) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+    let oww_dir = engine::resolve_oww_dir(resource_dir)
+        .ok_or_else(|| anyhow::anyhow!("OWW models not found"))?;
+    let mut features = engine::AudioFeatures::new(&oww_dir)?;
+    Ok(clips.iter().map(|clip| extract_speaker_embedding(&mut features, clip)).collect())
+}
+
+#[cfg(feature = "mock-wake")]
+pub(crate) fn speaker_embeddings_each(_resource_dir: &std::path::Path, _clips: &[Vec<f32>]) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+    anyhow::bail!("Speaker embeddings are unavailable in a mock-wake build")
 }
 
 #[cfg(feature = "mock-wake")]
@@ -5453,6 +5918,16 @@ fn try_device(
 mod tests {
     use std::path::PathBuf;
 
+    /// The capture lifecycle is process-wide state: the STT_* counters and buffer, the ring, the capture session id and
+    /// the mic baton. Under the parallel test runner, tests that read or write it raced each other (one sets the baton,
+    /// another starts a capture and finds it refused). Each such test holds this lock for its whole body. parking_lot
+    /// does not poison, so a failing assertion in one test cannot cascade into the others.
+    static CAPTURE_STATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    fn capture_state() -> parking_lot::MutexGuard<'static, ()> {
+        CAPTURE_STATE.lock()
+    }
+
     use super::level_from_rms;
     use super::VerifyMode;
 
@@ -5475,9 +5950,27 @@ mod tests {
         assert!(ob.contains("start_stt_capture_inner(origin, None)"));
     }
 
+    /// The delivery barrier and a capture start share one non-reentrant lock. The smart-pause hold path opens the
+    /// next capture from inside delivery; without releasing the barrier first it deadlocked, froze the hotkey
+    /// (UI) thread and made the whole app "not responding".
+    #[test]
+    fn hold_path_releases_the_delivery_barrier_before_starting_a_capture() {
+        let src = include_str!("wakeword_oww.rs");
+        let guard = src.find("let _delivery = ACTIVE_CAPTURE_ATTEMPT.lock();").expect("delivery guard");
+        let rel = src[guard..]
+            .find("start_stt_capture_with_origin(crate::directed::Origin::Direct);")
+            .expect("hold path starts a capture");
+        let between = &src[guard..guard + rel];
+        assert!(
+            between.contains("drop(_delivery);"),
+            "release the delivery barrier before starting the next capture (self-deadlock)"
+        );
+    }
+
     #[test]
     #[cfg(not(feature = "mock-wake"))]
     fn enrollment_mic_baton_blocks_native_capture() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering::SeqCst;
         struct Restore(bool, bool);
         impl Drop for Restore {
@@ -5496,6 +5989,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "mock-wake"))]
     fn enrollment_pause_waits_for_in_flight_wake_dispatch() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering::SeqCst;
         let previous = super::MIC_BATON_PASSED.load(SeqCst);
         let dispatch = super::WAKE_DISPATCH.lock();
@@ -6199,6 +6693,7 @@ mod tests {
     /// B9: the offline endpointer must behave exactly like the live atomics.
     #[test]
     fn test_endpoint_sim_matches_live_path() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering;
         use super::{EndpointSim, STT_SPEECH_DETECTED, STT_SILENCE_CHUNKS, STT_VOICED_CHUNKS,
                     STT_PAUSE_COUNT, STT_TOTAL_CHUNKS, CAPTURE_FLOOR_BITS};
@@ -6283,6 +6778,7 @@ mod tests {
     /// audio callback already saw are marked so they are not appended twice.
     #[test]
     fn test_seeded_capture_keeps_post_detection_speech() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering;
         const CH: usize = 1280;
         let reset = || {
@@ -6681,6 +7177,18 @@ mod tests {
         assert_eq!(super::endpoint_reason(false, 0, 0, 5, 20), "unknown");
     }
 
+    #[test]
+    fn test_should_stop_capture_with_no_speech_limit() {
+        // Normal default limit 100: at 50 chunks without speech, does not stop
+        assert!(!super::should_stop_capture_with_limit(false, 0, 0, 5, 50, 100));
+        assert!(super::should_stop_capture_with_limit(false, 0, 0, 5, 100, 100));
+
+        // Smart pause hold override limit (e.g. 25 chunks): stops at 25 without speech
+        assert!(!super::should_stop_capture_with_limit(false, 0, 0, 5, 24, 25));
+        assert!(super::should_stop_capture_with_limit(false, 0, 0, 5, 25, 25));
+        assert_eq!(super::endpoint_reason_with_limit(false, 0, 0, 5, 25, 25), "no_speech");
+    }
+
     /// buffer_rms_stats: peak + mean energy of a capture buffer.
     /// Silence ≈ 0, speech lands orders of magnitude above — the packet's
     /// mic-dead-vs-STT-fault discriminator.
@@ -6740,6 +7248,7 @@ mod tests {
     #[cfg(not(feature = "mock-wake"))]
     #[test]
     fn test_capture_had_speech_query() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering;
         super::STT_CAPTURING.store(false, Ordering::Relaxed);
         super::STT_VOICED_CHUNKS.store(9, Ordering::Relaxed);
@@ -6762,6 +7271,7 @@ mod tests {
     #[cfg(not(feature = "mock-wake"))]
     #[test]
     fn test_abort_resets_capture_state() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering;
         super::STT_CAPTURING.store(true, Ordering::Relaxed);
         super::STT_SPEECH_DETECTED.store(true, Ordering::Relaxed);
@@ -6788,6 +7298,7 @@ mod tests {
     #[cfg(not(feature = "mock-wake"))]
     #[test]
     fn test_abort_had_speech_arms() {
+        let _capture = capture_state();
         use std::sync::atomic::Ordering;
         super::STT_CAPTURING.store(true, Ordering::Relaxed);
         super::STT_VOICED_CHUNKS.store(5, Ordering::Relaxed);
@@ -6838,7 +7349,9 @@ mod tests {
     /// Abort bumps the session generation so in-flight buffers die on arrival.
     #[cfg(not(feature = "mock-wake"))]
     #[test]
-    fn test_abort_invalidates_session() {        use std::sync::atomic::Ordering;
+    fn test_abort_invalidates_session() {
+        let _capture = capture_state();
+        use std::sync::atomic::Ordering;
         let before = super::CAPTURE_SESSION_ID.load(Ordering::Relaxed);
         let _ = super::abort_stt_capture();
         let after = super::CAPTURE_SESSION_ID.load(Ordering::Relaxed);
@@ -7133,6 +7646,15 @@ mod verify_policy_tests {
         // Bare "next us" stays rejected (news/TV), at any probability.
         assert!(!verify_transcript_accept("next us", 0.99));
         assert!(!verify_transcript_accept("what is next us", 0.99));
+    }
+
+    #[test]
+    fn a_dead_mic_with_dither_still_counts_as_digital_silence_but_a_live_idle_room_does_not() {
+        assert!(is_digital_silence(0.0));
+        assert!(is_digital_silence(1.0e-9), "dither on a dead stream");
+        assert!(!is_digital_silence(4.6e-5), "measured idle floor of the working mic");
+        assert!(!is_digital_silence(7.0e-5));
+        assert!(!is_digital_silence(0.2));
     }
 
     #[test]

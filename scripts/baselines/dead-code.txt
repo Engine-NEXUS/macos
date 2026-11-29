@@ -3,9 +3,7 @@
 # Never add a line by hand to silence a new finding.
 admin_config.rs: field auto_train
 admin_config.rs: field brain_model
-admin_config.rs: field min_confidence
 admin_config.rs: field retrain_threshold
-admin_config.rs: function min_confidence
 admin_config.rs: function retrain_threshold
 architect.rs: field process_name
 architect.rs: variant AiExplanation
@@ -21,7 +19,6 @@ browser_center.rs: constant ACTIONS
 browser_center.rs: function read_page_markdown
 browser_center.rs: function to_intent
 calibration.rs: function wheel_step
-center.rs: constant ALL_SUB_CENTERS
 center.rs: enum ConfirmKind
 center.rs: field decoder_bias
 center.rs: field language
@@ -103,7 +100,6 @@ ocr.rs: function capture_screen_text_only
 ocr.rs: function is_available
 orchestrator.rs: function build_worker_payload
 orchestrator.rs: variant Idle
-orchestrator.rs: variant Listening
 orchestrator.rs: variant Speaking
 pii_filter.rs: function count_hits
 pipeline_bench.rs: function fmt_ms

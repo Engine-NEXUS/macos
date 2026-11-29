@@ -478,28 +478,191 @@
   transform: none;
 }
 
-/* Live caption (plan Phase 4) — the user's OWN words, growing while they
-   still talk. Shares .response-caption's position/font/shadow; a touch
-   dimmer than the assistant's reply so the two read as distinct even
-   though they occupy the same screen slot (never shown at the same time —
-   one is listening-only, the other speaking-only). No per-word animation:
-   the whole line replaces wholesale on each partial (Moonshine's own
-   semantics), so an animate-in-per-word would fight itself every update. */
-/* The user's own words sit on the same solid pill as the reply (white text on a light wallpaper was about 1.2:1),
-   distinguished by a dimmer pill and a lighter border, not by having no background. */
-.live-caption-pill {
-  display: inline-block;
-  background: var(--stage-surface);
-  color: var(--stage-text);
-  border: 1px solid var(--stage-border-strong);
-  border-radius: 10px;
-  padding: 2px 24px;
-  text-shadow: none;
+/* ─── Speech Pill (mic glyph + user's live partial / final transcript) ─── */
+.speech-pill-container {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: auto;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: transparent !important;
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  border: none !important;
+  z-index: 10000;
 }
 
-.live-caption {
-  opacity: 0.82;
-  font-size: 16.5px; /* match user-tuned reply caption size (caption-tuner 2026-10-09) */
+.speech-pill {
+  background: var(--stage-surface);
+  border: 1px solid var(--stage-border-strong);
+  border-radius: 10px;
+  padding: 4px 18px;
+  max-width: 620px;
+  min-height: 30px;
+  box-shadow: var(--stage-shadow-lg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  transition:
+    opacity 220ms ease,
+    transform 220ms ease;
+  will-change: opacity, transform;
+}
+
+.speech-pill-mic {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--stage-accent);
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.speech-pill-text {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-size: 16.5px;
+  font-weight: 550;
+  letter-spacing: -0.2px;
+  line-height: 1.4;
+  color: var(--stage-text-white);
+  text-shadow: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: center;
+  display: block;
+}
+
+/* ─── Action Receipt (small solid dark card under orb/island) ─── */
+.action-receipt-container {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: auto;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: transparent !important;
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  border: none !important;
+  z-index: 10000;
+  opacity: 0;
+  transition:
+    opacity 220ms ease,
+    transform 220ms ease;
+  will-change: opacity, transform;
+}
+
+.action-receipt-container--visible {
+  opacity: 1;
+}
+
+.action-receipt {
+  background: var(--stage-card-black);
+  border: 1px solid var(--stage-border-strong);
+  border-radius: 18px;
+  padding: 14px 20px 16px;
+  min-width: 300px;
+  max-width: 460px;
+  box-shadow: var(--stage-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  text-align: left;
+}
+
+.action-receipt-header {
+  font-family: var(--nx-font);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--stage-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.action-receipt--fail .action-receipt-header {
+  color: var(--stage-attention);
+}
+
+.action-receipt-main {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.action-receipt-tile {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.action-receipt-tile .nt-provider-logo,
+.action-receipt-tile .kit-logo-tile {
+  /* LogoTile sets an inline 28px size; !important lets the stylesheet win without touching it. */
+  width: 44px !important;
+  height: 44px !important;
+  min-width: 44px !important;
+  min-height: 44px !important;
+  box-sizing: border-box;
+  border-radius: 12px;
+}
+
+.action-receipt-tile .kit-logo-tile--image {
+  background-color: var(--stage-tile-light);
+  border: none;
+}
+
+.action-receipt-tile .kit-logo-img {
+  padding: 8px;
+}
+
+.action-receipt-tile .kit-logo-tile--monogram {
+  background-color: var(--stage-border-strong);
+  border: none;
+  color: var(--stage-text-white);
+  font-size: 20px;
+  line-height: 44px;
+}
+
+.action-receipt-title {
+  font-family: var(--nx-font);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--stage-text-white);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.action-receipt-detail {
+  font-family: var(--nx-font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--stage-text-muted);
+  word-break: break-word;
 }
 
 /* Loading indicator (plan §1.6) — the top-right Lottie spinner, retired
@@ -568,7 +731,61 @@
   .response-caption,
   .caption-black-capsule,
   .mercury-pill,
+  .speech-pill,
+  .action-receipt-container,
+  .action-receipt,
   .orb-slider {
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Listening dots and the finished sentence (no typing animation for a final transcript). */
+.speech-pill-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  color: var(--stage-text-white);
+}
+.speech-pill-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+  animation: speech-pill-dot 1.1s ease-in-out infinite;
+}
+.speech-pill-dots i:nth-child(2) { animation-delay: 0.16s; }
+.speech-pill-dots i:nth-child(3) { animation-delay: 0.32s; }
+@keyframes speech-pill-dot {
+  0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+/* words the recogniser has not confirmed yet: shown at once, but dimmer, so a later correction reads as settling, not as flicker */
+.speech-pill-tail { opacity: 0.55; transition: opacity 180ms ease-out; }
+.speech-pill-text--final { animation: speech-pill-fade 160ms ease-out both; }
+@keyframes speech-pill-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .speech-pill-dots i, .speech-pill-text--final { animation: none; opacity: 0.8; }
+}
+
+/* Stage text is never selectable: a stray click or drag on the overlay used to leave the caption text painted with the
+   system selection highlight (blue), which read as "copied text". Captions are read-only labels. */
+.speech-pill, .speech-pill *,
+.response-caption, .response-caption *,
+.caption-black-capsule, .caption-black-capsule *,
+.mercury-pill, .mercury-pill *,
+.caption-line, .caption-line *,
+.action-receipt, .action-receipt * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.speech-pill ::selection, .speech-pill::selection,
+.response-caption ::selection, .response-caption::selection,
+.caption-black-capsule ::selection, .caption-black-capsule::selection,
+.mercury-pill ::selection, .mercury-pill::selection,
+.caption-line ::selection, .caption-line::selection {
+  background: transparent;
+  color: inherit;
 }
