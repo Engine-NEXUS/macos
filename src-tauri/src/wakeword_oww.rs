@@ -1636,6 +1636,19 @@ pub(crate) mod engine {
                         + chunk.len() as u64
                 };
 
+                // ── Rust-side enrollment capture tap ────────────────────
+                // Captures 16 kHz chunks directly from cpal during voice
+                // enrollment (bypassing WebAudio ScriptProcessorNode) and
+                // skips KWS so saying "Nexus" phrases never triggers a wake.
+                if super::ENROLL_ACTIVE.load(Ordering::Relaxed) {
+                    let rms = {
+                        let sum_sq: f32 = chunk.iter().map(|s| s * s).sum();
+                        (sum_sq / chunk.len().max(1) as f32).sqrt()
+                    };
+                    super::push_enrollment_chunk(&chunk, rms);
+                    continue;
+                }
+
                 // ── Rust-side STT capture ──────────────────────────────
                 // If capturing, append chunk to buffer and run RMS VAD.
                 // Skip KWS during capture (prevents double-trigger).
@@ -2043,8 +2056,139 @@ static SPEAKER_CHECK: OnceCell<std::sync::Mutex<SpeakerCheck>> =
 
 #[cfg(not(feature = "mock-wake"))]
 struct SpeakerCheck {
-    features: engine::AudioFeatures,
+    features: Option<engine::AudioFeatures>,
+    encoder: Option<crate::speaker_encoder::SpeakerEncoder>,
     verifier: crate::voice_profile::SpeakerVerifier,
+}
+
+#[cfg(not(feature = "mock-wake"))]
+static ENROLL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(feature = "mock-wake"))]
+struct EnrollTap {
+    samples: Vec<f32>,
+    speech_chunks: usize,
+    silence_chunks: usize,
+    total_chunks: usize,
+    max_chunks: usize,
+    noise_floor: f32,
+    rms_tx: Option<std::sync::mpsc::SyncSender<f32>>,
+    done_tx: Option<std::sync::mpsc::Sender<Vec<f32>>>,
+}
+
+#[cfg(not(feature = "mock-wake"))]
+static ENROLL_TAP: parking_lot::Mutex<Option<EnrollTap>> = parking_lot::Mutex::new(None);
+
+#[cfg(not(feature = "mock-wake"))]
+fn push_enrollment_chunk(chunk: &[f32], rms: f32) {
+    let mut guard = ENROLL_TAP.lock();
+    let Some(tap) = guard.as_mut() else {
+        ENROLL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    };
+    if let Some(tx) = &tap.rms_tx {
+        let _ = tx.try_send(level_from_rms(rms));
+    }
+    tap.samples.extend_from_slice(chunk);
+    tap.total_chunks += 1;
+    let thr = (tap.noise_floor * 2.5).max(0.008);
+    if rms > thr {
+        tap.speech_chunks += 1;
+        tap.silence_chunks = 0;
+    } else if tap.speech_chunks >= 2 {
+        tap.silence_chunks += 1;
+    }
+    let min_chunks = 13; // ~1.04s
+    let done = tap.total_chunks >= tap.max_chunks
+        || (tap.speech_chunks >= 3 && tap.silence_chunks >= 7 && tap.total_chunks >= min_chunks);
+    if done {
+        ENROLL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut finished) = guard.take() {
+            if let Some(tx) = finished.done_tx.take() {
+                let _ = tx.send(std::mem::take(&mut finished.samples));
+            }
+        }
+    }
+}
+
+/// Capture one enrollment phrase directly from the active `cpal` 16 kHz stream,
+/// streaming RMS levels via `enrollment:rms` events and stopping on VAD end-of-speech.
+#[cfg(not(feature = "mock-wake"))]
+pub fn record_enrollment_clip_native<R: Runtime>(
+    app: &AppHandle<R>,
+    max_ms: u64,
+) -> Result<Vec<f32>, String> {
+    if CPAL_STREAM.read().is_none() || MIC_BATON_PASSED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("cpal_unavailable".to_string());
+    }
+    let noise_floor = f32::from_bits(NOISE_FLOOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
+        .clamp(0.0005, 0.05);
+    let max_chunks = ((max_ms.clamp(1500, 8000) as usize) / 80).max(18);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let (rms_tx, rms_rx) = std::sync::mpsc::sync_channel::<f32>(32);
+
+    {
+        let mut guard = ENROLL_TAP.lock();
+        *guard = Some(EnrollTap {
+            samples: Vec::with_capacity(max_chunks * 1280),
+            speech_chunks: 0,
+            silence_chunks: 0,
+            total_chunks: 0,
+            max_chunks,
+            noise_floor,
+            rms_tx: Some(rms_tx),
+            done_tx: Some(done_tx),
+        });
+    }
+    ENROLL_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let app_rms = app.clone();
+    let rms_handle = std::thread::Builder::new()
+        .name("enroll-rms".into())
+        .spawn(move || {
+            while let Ok(lvl) = rms_rx.recv() {
+                let _ = tauri::Emitter::emit(&app_rms, "enrollment:rms", lvl);
+            }
+        })
+        .ok();
+
+    let timeout = std::time::Duration::from_millis(max_ms.clamp(1500, 8000) + 1200);
+    let res = done_rx.recv_timeout(timeout);
+    ENROLL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut guard = ENROLL_TAP.lock();
+        *guard = None;
+    }
+    if let Some(h) = rms_handle {
+        let _ = h.join();
+    }
+    let _ = tauri::Emitter::emit(app, "enrollment:rms", 0.0f32);
+    res.map_err(|_| "Enrollment capture timed out".to_string())
+}
+
+#[cfg(feature = "mock-wake")]
+pub fn record_enrollment_clip_native<R: Runtime>(
+    _app: &AppHandle<R>,
+    _max_ms: u64,
+) -> Result<Vec<f32>, String> {
+    Err("cpal_unavailable".to_string())
+}
+
+/// Inspect the current OS default input device name and flag Bluetooth HFP/SCO routes.
+#[cfg(not(feature = "mock-wake"))]
+pub fn active_input_device_route() -> (String, bool) {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let name = cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.name().ok())
+        .unwrap_or_else(|| "Default Microphone".to_string());
+    let bt_warn = crate::voice_profile::is_bluetooth_or_headset_mic_name(&name);
+    (name, bt_warn)
+}
+
+#[cfg(feature = "mock-wake")]
+pub fn active_input_device_route() -> (String, bool) {
+    ("Mock Microphone".to_string(), false)
 }
 
 /// Push a chunk into the verify ring, evicting oldest beyond capacity.
@@ -4446,10 +4590,23 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 /// Signalling is a self-send on WAKE_TX of a `verified` candidate so the single
 /// existing fire path (the wake loop body) stays the only place that fires.
 #[cfg(not(feature = "mock-wake"))]
-/// Mean-pooled speaker embedding for turn-level authorship checks. Uses the
-/// same separate AudioFeatures instance and chunking as wake verification.
-fn turn_embedding(check: &mut SpeakerCheck, audio: &[f32]) -> Option<Vec<f32>> {
-    extract_speaker_embedding(&mut check.features, audio)
+pub(crate) struct EnrollmentExtraction {
+    pub embeddings: Vec<Vec<f32>>,
+    pub model_id: String,
+    pub embedding_dim: usize,
+}
+
+#[cfg(not(feature = "mock-wake"))]
+/// Mean-pooled or dedicated speaker embedding for wake & turn-level checks.
+fn turn_embedding(check: &mut SpeakerCheck, audio: &[f32]) -> Option<(Vec<f32>, String)> {
+    if let Some(enc) = check.encoder.as_mut() {
+        let relevant = crate::voice_profile::speaker_audio_window(audio).unwrap_or(audio);
+        let emb = enc.extract_embedding(relevant).ok()?;
+        return Some((emb, enc.model_id().to_string()));
+    }
+    let features = check.features.as_mut()?;
+    let emb = extract_speaker_embedding(features, audio)?;
+    Some((emb, crate::voice_profile::LEGACY_OWW_MODEL_ID.to_string()))
 }
 
 #[cfg(not(feature = "mock-wake"))]
@@ -4470,22 +4627,88 @@ fn extract_speaker_embedding(features: &mut engine::AudioFeatures, audio: &[f32]
     crate::voice_profile::pool_speaker_frames(arr.as_slice()?)
 }
 
+/// Extract speaker embeddings using the dedicated `speaker_model.onnx` when installed,
+/// falling back to legacy OWW 96-dim features otherwise.
+#[cfg(not(feature = "mock-wake"))]
+pub(crate) fn enrollment_embeddings_with_model(
+    resource_dir: &std::path::Path,
+    clips: &[Vec<f32>],
+) -> anyhow::Result<EnrollmentExtraction> {
+    if let Some((model_path, _)) = crate::speaker_encoder::resolve_speaker_model(resource_dir) {
+        let mut encoder = crate::speaker_encoder::SpeakerEncoder::load(&model_path)?;
+        let model_id = encoder.model_id().to_string();
+        let mut embeddings = Vec::with_capacity(clips.len());
+        for (index, clip) in clips.iter().enumerate() {
+            let relevant = crate::voice_profile::speaker_audio_window(clip).unwrap_or(clip);
+            let emb = encoder.extract_embedding(relevant).map_err(|e| {
+                anyhow::anyhow!("Could not extract speaker embedding for clip {}: {e}", index + 1)
+            })?;
+            embeddings.push(emb);
+        }
+        let embedding_dim = embeddings.first().map(|v| v.len()).unwrap_or(0);
+        return Ok(EnrollmentExtraction {
+            embeddings,
+            model_id,
+            embedding_dim,
+        });
+    }
+
+    tracing::warn!(
+        "speaker_model.onnx not found — falling back to legacy OWW 96-dim features (weak speaker discrimination)"
+    );
+    let oww_dir = engine::resolve_oww_dir(resource_dir)
+        .ok_or_else(|| anyhow::anyhow!("OWW models not found"))?;
+    let mut features = engine::AudioFeatures::new(&oww_dir)?;
+    let embeddings: Vec<Vec<f32>> = clips
+        .iter()
+        .enumerate()
+        .map(|(index, clip)| {
+            extract_speaker_embedding(&mut features, clip).ok_or_else(|| {
+                anyhow::anyhow!("Could not extract speaker embedding for clip {}", index + 1)
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(EnrollmentExtraction {
+        embeddings,
+        model_id: crate::voice_profile::LEGACY_OWW_MODEL_ID.to_string(),
+        embedding_dim: crate::voice_profile::LEGACY_OWW_DIM,
+    })
+}
+
 /// Enrollment uses exactly the normalization, shape, reset and pooling used
 /// for live speaker checks, rather than sending raw mel output to the model.
 #[cfg(not(feature = "mock-wake"))]
 pub(crate) fn enrollment_embeddings(resource_dir: &std::path::Path, clips: &[Vec<f32>]) -> anyhow::Result<Vec<Vec<f32>>> {
-    let oww_dir = engine::resolve_oww_dir(resource_dir)
-        .ok_or_else(|| anyhow::anyhow!("OWW models not found"))?;
-    let mut features = engine::AudioFeatures::new(&oww_dir)?;
-    clips.iter().enumerate().map(|(index, clip)| {
-        extract_speaker_embedding(&mut features, clip)
-            .ok_or_else(|| anyhow::anyhow!("Could not extract speaker embedding for clip {}", index + 1))
-    }).collect()
+    Ok(enrollment_embeddings_with_model(resource_dir, clips)?.embeddings)
 }
 
 #[cfg(feature = "mock-wake")]
 pub(crate) fn enrollment_embeddings(_resource_dir: &std::path::Path, _clips: &[Vec<f32>]) -> anyhow::Result<Vec<Vec<f32>>> {
     anyhow::bail!("Voice enrollment is unavailable in a mock-wake build")
+}
+
+#[cfg(not(feature = "mock-wake"))]
+fn init_speaker_check<R: Runtime>(app: &AppHandle<R>) -> Option<SpeakerCheck> {
+    let res_dir = app.path().resource_dir().ok()?;
+    let data_dir = app.path().app_data_dir().ok()?;
+    let profile_path = data_dir.join("voice_profile.json");
+    let verifier = crate::voice_profile::SpeakerVerifier::new(profile_path).ok()?;
+    if let Some((model_path, _)) = crate::speaker_encoder::resolve_speaker_model(&res_dir) {
+        if let Ok(encoder) = crate::speaker_encoder::SpeakerEncoder::load(&model_path) {
+            return Some(SpeakerCheck {
+                features: None,
+                encoder: Some(encoder),
+                verifier,
+            });
+        }
+    }
+    let oww_dir = engine::resolve_oww_dir(&res_dir)?;
+    let features = engine::AudioFeatures::new(&oww_dir).ok()?;
+    Some(SpeakerCheck {
+        features: Some(features),
+        encoder: None,
+        verifier,
+    })
 }
 
 /// Verify one captured turn against the enrolled voice profile. Unlike wake
@@ -4503,18 +4726,8 @@ pub(crate) fn verify_turn_audio<R: Runtime>(
         return (TurnOwnership::Unenrolled, 0.0);
     }
 
-    fn init_check<R: Runtime>(app: &AppHandle<R>) -> Option<SpeakerCheck> {
-        let res_dir = app.path().resource_dir().ok()?;
-        let data_dir = app.path().app_data_dir().ok()?;
-        let oww_dir = engine::resolve_oww_dir(&res_dir)?;
-        let features = engine::AudioFeatures::new(&oww_dir).ok()?;
-        let profile_path = data_dir.join("voice_profile.json");
-        let verifier = crate::voice_profile::SpeakerVerifier::new(profile_path).ok()?;
-        Some(SpeakerCheck { features, verifier })
-    }
-
     if SPEAKER_CHECK.get().is_none() {
-        if let Some(check) = init_check(app) {
+        if let Some(check) = init_speaker_check(app) {
             let _ = SPEAKER_CHECK.set(std::sync::Mutex::new(check));
         }
     }
@@ -4533,10 +4746,18 @@ pub(crate) fn verify_turn_audio<R: Runtime>(
         Some(profile) => profile.clone(),
         None => return (TurnOwnership::Unenrolled, 0.0),
     };
-    let embedding = match turn_embedding(&mut check, audio) {
-        Some(embedding) => embedding,
+    let (embedding, active_model_id) = match turn_embedding(&mut check, audio) {
+        Some(pair) => pair,
         None => return (TurnOwnership::Uncertain, 0.0),
     };
+    if profile.model_id != active_model_id || embedding.len() != profile.embedding_dim {
+        tracing::warn!(
+            "speaker-verify: model mismatch (profile={}, active={}) — failing closed",
+            profile.model_id,
+            active_model_id
+        );
+        return (TurnOwnership::Uncertain, f32::NEG_INFINITY);
+    }
     let similarity = crate::voice_profile::verify_speaker(&profile, &embedding);
     (classify_turn_owner(Some(&profile), Some(similarity)), similarity)
 }
@@ -4544,25 +4765,10 @@ pub(crate) fn verify_turn_audio<R: Runtime>(
 /// Verify a wake candidate's speaker against the enrolled voice profile.
 /// Returns Some(true) if verified, Some(false) if rejected, None if
 /// verification cannot complete. The caller rejects `None` when Voice Lock is on.
-///
-/// Uses a separate AudioFeatures instance (not the live engine's) so the
-/// streaming buffers stay pristine. Processes the last 16 chunks of audio
-/// (~1.28s) to fill the feature buffer, then mean-pools for a robust
-/// speaker embedding.
 #[cfg(not(feature = "mock-wake"))]
 fn verify_speaker_at_fire<R: Runtime>(app: &AppHandle<R>, audio: &[f32]) -> Option<(bool, f32)> {
-    fn init_check<R: Runtime>(app: &AppHandle<R>) -> Option<SpeakerCheck> {
-        let res_dir = app.path().resource_dir().ok()?;
-        let data_dir = app.path().app_data_dir().ok()?;
-        let oww_dir = engine::resolve_oww_dir(&res_dir)?;
-        let features = engine::AudioFeatures::new(&oww_dir).ok()?;
-        let profile_path = data_dir.join("voice_profile.json");
-        let verifier = crate::voice_profile::SpeakerVerifier::new(profile_path).ok()?;
-        Some(SpeakerCheck { features, verifier })
-    }
-
     if SPEAKER_CHECK.get().is_none() {
-        if let Some(check) = init_check(app) {
+        if let Some(check) = init_speaker_check(app) {
             let _ = SPEAKER_CHECK.set(std::sync::Mutex::new(check));
         }
     }
@@ -4574,11 +4780,15 @@ fn verify_speaker_at_fire<R: Runtime>(app: &AppHandle<R>, audio: &[f32]) -> Opti
         return None;
     }
 
-    let embedding = turn_embedding(&mut check, audio)?;
-    let (sim, verified) = check.verifier.verify(&embedding);
+    let (embedding, active_model_id) = turn_embedding(&mut check, audio)?;
+    let (sim, verified) = check
+        .verifier
+        .verify_for_model(&embedding, Some(&active_model_id));
     tracing::debug!(
-        "speaker-verify: similarity={:.3} verified={}",
-        sim, verified
+        "speaker-verify: model={} similarity={:.3} verified={}",
+        active_model_id,
+        sim,
+        verified
     );
     Some((verified, sim))
 }

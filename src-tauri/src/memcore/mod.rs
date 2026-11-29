@@ -16,11 +16,13 @@ pub mod briefing;
 pub mod corrections;
 pub mod curator;
 pub mod crypto;
+pub mod explain;
 pub mod google_io;
 pub mod health;
 pub mod hygiene;
 pub mod mailtriage;
 pub mod mailwatch;
+pub mod phrase_bank;
 pub mod github_watch;
 pub mod deploy_watch;
 #[cfg(test)]

@@ -252,6 +252,7 @@ mod tests {
             delivery: Delivery::default(),
             read: ReadState::Unread,
             expires_at_ms: 1_000,
+            hints: Default::default(),
         }
     }
 

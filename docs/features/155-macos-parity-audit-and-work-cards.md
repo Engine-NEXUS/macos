@@ -1,5 +1,7 @@
 # 155 — macOS parity audit and work cards (AUDIT ONLY, nothing here has run on a Mac)
 
+> **CORRECTION (2026-11-23) — docs-only, append-only:** this 2026-11-01 audit is a historical snapshot. Several of its "Windows-only stub" findings were already obsolete by the 2026-11-06/07 Phase 3 work and are contradicted by the current code in `Engine-NEXUS/macos`: AXUIElement grounding (`ax_mac.rs`), Vision OCR (`ocr_mac.rs` → `crate::ocr`), window tiling + `pmset displaysleepnow` (`window_tile.rs`) and sidebar vibrancy (`dyn_windows.rs` → `window_vibrancy::apply_vibrancy`, `NSVisualEffectMaterial::Sidebar`) are real implementations, as is the macOS ghost-mouse path in `live/commands/mouse.rs`. The P1 table in §2 and the hand-mode row in §1 are corrected below; old text is retained for history. Genuine remaining gaps: Focus Mode throttling (`focus_throttle.rs` non-Windows returns `None`), Hand Mode live injection (`hand/mod.rs::live_supported()` = `cfg!(windows)`), adaptive glass luminance, the Win-search launcher (`live/commands/launcher.rs`), M5 notarisation, M13 `nexus start` provenance and M14 CoreML. Every `macos-port.yml` reference below is historical: that file no longer exists; `macos-probe.yml` is a probe and `ci.yml:rust-check-macos` is the real compile/test gate. Nothing was built, tested or run on a Mac for this correction. Record: `docs/changes/182-macos-parity-docs-correction-and-audit-2026-11-23.md`.
+
 Asked for: "make NEXUS 100% compatible for the MacBook too". This document is the evidence-based starting
 point. **No Rust, TypeScript or Python was changed for macOS.** Two small config edits are listed in §5.
 
@@ -8,6 +10,9 @@ point. **No Rust, TypeScript or Python was changed for macOS.** Two small config
 * Nothing in this repository has ever been compiled for macOS by the people writing it. `docs/features/117`
   says so, and `.github/workflows/macos-port.yml` exists to fix that, but see finding **P0-3**: that job only
   runs on the branch `feat/action-kernel`, so it does not run on `main`, on this branch, or on pull requests.
+  **[2026-11-23: historical — `macos-port.yml` no longer exists. It was replaced by `.github/workflows/macos-probe.yml`
+  (a command probe, not a gate); the real macOS compile/test gate is `.github/workflows/ci.yml`, job
+  `rust-check-macos`.]**
 * This audit was done from a Linux cloud container with no Apple SDK. `cargo check --target
   aarch64-apple-darwin` was attempted twice and fails in C/Objective-C build scripts (`objc2-exception-helper`,
   `ring`) because no macOS headers exist. So **every claim below is read from source, not observed running**.
@@ -30,7 +35,7 @@ point. **No Rust, TypeScript or Python was changed for macOS.** Two small config
 | Safety-net speech | `tts_system.rs` (macOS branch) |
 | Meeting detection | `meeting_detect.rs` (process-name list incl. `zoom.us`) |
 | Paste (Cmd+V) | `live/commands/keyboard.rs` (`Key::Meta` on macOS) |
-| Hand mode live pointer | `hand/mod.rs` (AXIsProcessTrusted guard, CoreGraphics cursor position) |
+| Hand mode live pointer (CORRECTED 2026-11-23) | `hand/mod.rs`: camera/landmark tracking and CoreGraphics cursor **read** exist, but `live_supported()` at `hand/mod.rs:24` is `cfg!(target_os = "windows")` — on macOS the mode is fail-closed to read-only preview (no live pointer injection). Previously this row claimed a working macOS live pointer; that was wrong. |
 | Raw key chords | `shortcuts/exec.rs` (`vk_to_mac`, enigo `Key::Raw`) |
 | Secrets | `keyring` with `apple-native` (Cargo.toml) |
 | Bundle metadata | `Info.plist` (mic, camera, screen recording, Apple Events strings, `nexus://` scheme), `icons/icon.icns`, `macOSPrivateApi` |
@@ -56,7 +61,9 @@ Unit conversion needs care: stage hitbox rects are physical pixels on Windows, m
 
 **P0-3. The macOS compile gate is not running.** `.github/workflows/macos-port.yml` triggers on
 `feat/action-kernel` only. Without it, a macOS compile error in any `cfg(target_os = "macos")` block is
-invisible until a release build fails. See §5 (edited).
+invisible until a release build fails. See §5 (edited). **[CORRECTION 2026-11-23: this finding is historical —
+`macos-port.yml` is gone. The current probe is `.github/workflows/macos-probe.yml` (system/Accessibility command
+probe, not a compile gate); the gate that compiles and tests macOS is `.github/workflows/ci.yml:rust-check-macos`.]**
 
 **P0-4. Hardened-runtime entitlements are incomplete.** `entitlements.plist` has audio-input but no
 `com.apple.security.device.camera` (Hand Mode's camera would be denied after signing) and no
@@ -75,13 +82,13 @@ verification will then report the failure rather than lie, but the feature does 
 
 | Feature | Evidence | Effect on a Mac |
 |---|---|---|
-| Ghost "click the X button" grounding | `screen.rs::unix_extra::list_actionables()` returns `Vec::new()` | Named clicks never resolve; falls to vision (needs a Gemini/Groq key) |
-| Ghost mouse / app launcher | `live/commands/mouse.rs` stub returns `None`; `launcher.rs` returns `Err("Windows-only")` | "open X" via Ghost drill fails; Ghost cursor ring has no position |
-| Local OCR fallback | `ocr.rs` is `#[cfg(target_os = "windows")]` in `lib.rs` | "what's on my screen" with no cloud key has no offline path |
-| "Tidy up" windows / display off | `window_tile.rs` non-Windows: empty window list, `display_off()` returns Err | Tile and "turn the screen off" refuse |
-| Focus Mode throttling | `focus_throttle.rs` non-Windows: `lower()` returns `None` | Focus Mode pauses NEXUS loops but never lowers other apps (safe, but half a feature) |
-| Adaptive glass luminance | `luminance_probe.rs` returns `None` (defaults to 30.0 = always "dark") | Light wallpapers get dark-mode text contrast |
-| Liquid-glass sidebar blur | `sidebar_backdrop.rs`, `dwm_corners.rs` are Windows-only | No blur / rounded-corner treatment; `window-vibrancy` is already a dependency and is the likely route |
+| Ghost "click the X button" grounding (CORRECTED 2026-11-23) | `screen.rs::unix_extra::list_actionables()` now calls `crate::ax_mac::list_actionables()` on macOS; `ax_mac.rs` has real AXUIElement FFI (`AXUIElementCopyMultipleAttributeValues`, `AXUIElementPerformAction`, AXPress-by-name). Was: "`Vec::new()`". | Named clicks resolve through Accessibility on macOS (untested live with real windows); falls back to the non-Windows `Vec::new()` on Linux. |
+| Ghost mouse / app launcher (HALF-STALE CORRECTED 2026-11-23) | `live/commands/mouse.rs` has a real macOS path (enigo pointer + AX press + `macos_foreground` focus verify); only `live/commands/launcher.rs:44-48` still returns `Err("launcher: Win-search open is Windows-only for now")`. Was: "mouse.rs stub returns `None`". | Ghost named clicks / pointer work on macOS; Win-search app open still fails there (use `open -a` / launch services instead). |
+| Local OCR fallback (CORRECTED 2026-11-23) | `ocr_mac.rs` is mounted as `crate::ocr` in `lib.rs` via `#[cfg(target_os = "macos")] #[path = "ocr_mac.rs"]`; it uses Vision `VNRecognizeTextRequest`/`VNImageRequestHandler`, fail-open, same function shape as Windows `ocr.rs`. Was: "no offline path". | Offline OCR exists on macOS (needs Screen Recording permission; first request builds Vision's model cache). |
+| "Tidy up" windows / display off (CORRECTED 2026-11-23) | `window_tile.rs` has a macOS AX adapter (`#[cfg(any(target_os = "macos", test))]`) and `/usr/bin/pmset displaysleepnow` for display off. Was: "empty window list, `display_off()` returns Err". | Tile / display-off implemented in source; not exercised on a real Mac with real windows. |
+| Focus Mode throttling (still a gap) | `focus_throttle.rs` non-Windows: `lower()` returns `None`, `sample_processes()` empty (verified 2026-11-23) | Focus Mode pauses NEXUS loops but never lowers other apps on macOS (safe, but half a feature). |
+| Adaptive glass luminance (still a gap) | `luminance_probe.rs` is Windows GDI and is `#[cfg(test)]`-only in `lib.rs`; `dyn_windows.rs` macOS uses a fixed `NSVisualEffectMaterial::Sidebar` / `NSVisualEffectState::Active` material | No adaptive luminance-driven light/dark glass switch on macOS; a static vibrancy material is applied to the sidebar. |
+| Liquid-glass sidebar blur (CORRECTED 2026-11-23) | `dyn_windows.rs` macOS branch calls `window_vibrancy::apply_vibrancy` with `NSVisualEffectMaterial::Sidebar` (and rounded/capture-exclusion handling). Was: "no blur treatment". | Sidebar gets a real `NSVisualEffectView` blur on macOS; luminance-adaptive variant remains open (row above). |
 | WebView permission auto-approve | `mic_permissions.rs` handler is WebView2-only | WKWebView will show its own camera/mic prompt per window |
 | Esc cancels Ghost via global shortcut | works only where `tauri-plugin-global-shortcut` exists (not Linux) | Expected to work; unverified |
 
@@ -142,6 +149,9 @@ Suggested order: M1, M5, M2, M3, M4, then M6, M8, M7, then the rest.
    `cargo test --lib` step is now `continue-on-error` so a first-run test failure does not turn every PR red;
    the `cargo check` step is the gate. **Side effect:** pull requests will now show a macOS check, and it may be
    red on its first run (that is the point: it will list the real compile errors for card M1).
+   **[CORRECTION 2026-11-23: this edit is historical — `macos-port.yml` no longer exists. The replacement probe
+   is `.github/workflows/macos-probe.yml`; the compile/test gate is `.github/workflows/ci.yml:rust-check-macos`.
+   The probe is not a gate.]**
 2. `src-tauri/entitlements.plist`: added `com.apple.security.device.camera` and
    `com.apple.security.automation.apple-events`. Neither takes effect until a signed build is made; they cannot
    break the Windows build.

@@ -30,6 +30,50 @@ pub fn init_disk_cache(app_data: &std::path::Path) {
     let _ = DISK_DIR.set(crate::tts_cache_disk::dir_for(app_data));
 }
 
+// ── barge ducking ──────────────────────────────────────────────────────────
+// Barge-in lowers our own playback for 5 s so the mic can hear the owner over it.
+static DUCK_GAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+static DUCK_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn duck(on: bool) {
+    if on {
+        DUCK_GAIN.store(250, Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        DUCK_UNTIL_MS.store(now_ms + 5000, Ordering::Relaxed);
+    } else {
+        DUCK_GAIN.store(1000, Ordering::Relaxed);
+        DUCK_UNTIL_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn duck_gain(on: bool, now_ms: u64, until_ms: u64) -> f32 {
+    if !on {
+        1.0
+    } else if now_ms < until_ms {
+        0.25
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn is_ducked() -> bool {
+    let on = DUCK_GAIN.load(Ordering::Relaxed) < 1000;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let until_ms = DUCK_UNTIL_MS.load(Ordering::Relaxed);
+    duck_gain(on, now_ms, until_ms) < 1.0
+}
+
+pub(crate) fn apply_duck(sink: &rodio::Sink) {
+    let gain = if is_ducked() { 0.25 } else { 1.0 };
+    sink.set_volume(gain);
+}
+
 /// Speech calls in flight (speak_text / speak_cached). Background cache rendering waits for 0 so it
 /// never competes with a line the user is waiting for.
 static LIVE_SPEECH: AtomicUsize = AtomicUsize::new(0);
@@ -465,7 +509,8 @@ pub async fn pregenerate_cache(
     // the first 429 (the rest are rendered locally and upgraded on a later boot).
     let mut cloud_throttled = false;
 
-    for phrase in CACHED_PHRASES {
+    // Stock lines plus the wording banks of the logon question and its answers (short, cacheable).
+    for phrase in CACHED_PHRASES.iter().copied().chain(crate::memcore::phrase_bank::stock_lines()) {
         // 1. disk
         if let Some(audio) = disk_lookup(phrase, voice).await {
             let cloud_available = crate::tts_health::edge_recently_ok()

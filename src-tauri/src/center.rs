@@ -547,6 +547,8 @@ pub fn center_id_for(intent: &ParsedIntent) -> CenterId {
 
         ParsedIntent::WatchScreenEmail
         | ParsedIntent::Directions { .. }
+        | ParsedIntent::RouteFollowUp { .. }
+        | ParsedIntent::TripReminder { .. }
         | ParsedIntent::PlacesSearch { .. }
         | ParsedIntent::PlaceInfo { .. }
         | ParsedIntent::AnalyseThisEmail
@@ -1282,6 +1284,9 @@ mod director_tests {
             "deterministic-dictation",
             "deterministic-screen-analysis",
             "deterministic-directions",
+            "deterministic-directions-question",
+            "deterministic-route-follow-up",
+            "deterministic-trip-reminder",
             "deterministic-memory",
             "deterministic-persona",
             "deterministic-places",

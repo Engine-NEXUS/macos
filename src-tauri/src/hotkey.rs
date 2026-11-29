@@ -120,7 +120,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
                         .try_state::<std::sync::Arc<crate::meeting_detect::MeetingState>>()
                         .map(|ms| ms.tts_playing.load(std::sync::atomic::Ordering::Relaxed))
                         .unwrap_or(false),
-                    has_request: crate::orchestrator::has_active_request(),
+                    has_request: crate::orchestrator::has_active_request() || crate::turn_pending::is_pending(),
                     ghost: crate::ghost::session_active(),
                 };
 
@@ -158,8 +158,9 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
                             ms.set_tts_playing(false);
                         }
 
-                        // 2. Cancel in-flight orchestrator requests
+                        // 2. Cancel in-flight orchestrator requests and any turn held for a continuation.
                         crate::orchestrator::cancel_active();
+                        crate::turn_pending::cancel();
 
                         // 3. Abort STT capture
                         crate::wakeword_oww::abort_stt_capture();

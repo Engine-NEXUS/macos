@@ -18,6 +18,12 @@ use std::time::Duration;
 
 /// The user counts as away after this much keyboard and mouse silence.
 pub const AWAY_MS: u64 = 30_000;
+
+/// Pure: whether the user is currently away from the PC based on idle duration.
+/// The monitor uses this to decide whether an agent's finished alert may speak now.
+pub fn is_away(idle_ms: Option<u64>) -> bool {
+    idle_ms.map_or(false, |i| i >= AWAY_MS)
+}
 /// A wait must be visible this long before it is told (a prompt that is answered at once is not news).
 const DEBOUNCE_MS: u64 = 2_000;
 /// While the user stays away, a still-unanswered wait is mentioned again this often...

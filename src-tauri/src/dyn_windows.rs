@@ -159,6 +159,30 @@ impl WindowConfig {
         }
     }
 
+    /// Short-lived alert toast window (notify_toast.rs). Created on demand, shown without focus.
+    pub fn notify_toast() -> Self {
+        Self {
+            label: "notify-toast", title: "NEXUS Alert", url: "notify-toast.html",
+            width: 520., height: 520., min_width: None, min_height: None,
+            resizable: false, decorations: false, transparent: true,
+            always_on_top: true, skip_taskbar: true, shadow: false,
+            focus: false, center: false, hidden_title: true,
+        }
+    }
+
+    /// The Agent Island (agent_island.rs): a pill of agent logos at the top of the screen that expands on hover or a
+    /// permission request. Sized and placed by Rust, shown without focus. Non-activating: the caller uses
+    /// set_ignore_cursor_events and never makeKeyAndOrderFront.
+    pub fn agent_island() -> Self {
+        Self {
+            label: "agent-island", title: "NEXUS Agents", url: "agent-island.html",
+            width: 760., height: 430., min_width: None, min_height: None,
+            resizable: false, decorations: false, transparent: true,
+            always_on_top: true, skip_taskbar: true, shadow: false,
+            focus: false, center: false, hidden_title: true,
+        }
+    }
+
     /// Orb Customization Studio window — 800px wide (twice Settings width),
     /// positioned to the left of the Settings sidebar.
     pub fn orb_studio() -> Self {
@@ -253,7 +277,7 @@ pub fn get_or_create_window<R: Runtime>(
 
     #[cfg(target_os = "macos")]
     {
-        if config.label == "sidebar" {
+        if matches!(config.label, "sidebar" | "agent-island" | "notify-toast") {
             // NOTE: loading-indicator deliberately does NOT get vibrancy —
             // it must be fully transparent with no blur (per user spec).
             use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};

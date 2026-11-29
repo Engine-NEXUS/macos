@@ -17,6 +17,7 @@ use super::mailtriage::{
     alert_text_with, sender_label, sender_label_with, subject_label, MailMeta, Triage, Category,
     DB_HIGH, DB_MEDIUM, EXAM_STRONG, EXAM_WEAK, HACK_DEADLINE, HACK_RECEIVED,
 };
+use super::explain::any;
 use super::selfnames::SelfNames;
 use super::names;
 use super::{flag, log_egress};
@@ -276,13 +277,18 @@ pub fn build_prompt_with(t: &Triage, m: &MailMeta, names: &SelfNames) -> (String
         raw_sender
     };
 
-    let user = format!(
+    let mut user = format!(
         "Category: {}\nFrom: {}\nSubject: {}\nPreview: {}",
         t.category.as_str(),
         sender,
         subject_label(m),
         clip_snippet(&m.snippet, 200)
     );
+    // The body extract (important mail only, in memory only): trimmed again here, and redacted with the rest below.
+    let body = super::explain::clean_for_speech(&m.body);
+    if !body.trim().is_empty() {
+        user.push_str(&format!("\nBody extract: {}", clip_snippet(&body, 700)));
+    }
 
     (SYSTEM.to_string(), sanitize(&user))
 }
@@ -307,6 +313,10 @@ pub fn accept_line(line: &str, _t: &Triage, m: &MailMeta) -> Option<String> {
         || line.contains('@')
         || line.to_lowercase().contains("www.")
     {
+        return None;
+    }
+    // A spoken line has no quotation marks, ellipsis or brackets, and is never a copy of the subject.
+    if super::explain::echoes_source(line, &m.subject, super::explain::ECHO_RUN) {
         return None;
     }
 
@@ -349,6 +359,14 @@ pub fn accept_line(line: &str, _t: &Triage, m: &MailMeta) -> Option<String> {
     }
 
     Some(line.trim_end_matches(&['.', '!', '?', ',', ';', ':'][..]).to_string())
+}
+
+/// The explanation for a mail without any model: the category rules, then the explainer (security notices, topic,
+/// what it asks and by when from the body extract), then an honest generic line. `known` is false for the generic line.
+pub fn explained_text(t: &Triage, m: &MailMeta, address: Option<&str>, names: &SelfNames) -> (String, bool) {
+    let lead = local_plain_with(t, m, None, names).map(|l| l.trim_end_matches('.').to_string());
+    let e = super::explain::explain_mail(t, m, lead, names);
+    (tail(address, &e.text), e.known)
 }
 
 /// Prepend or append address and ensure final period.
@@ -511,6 +529,8 @@ mod tests {
             snippet: snippet.into(),
             labels: vec!["INBOX".into()],
             date_ms: 1_700_000_000_000,
+            rfc822_id: String::new(),
+            body: String::new(),
         }
     }
 

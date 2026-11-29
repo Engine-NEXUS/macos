@@ -14,6 +14,10 @@
 //! `~/.local/share` on Linux, while the pre-existing envless fallbacks
 //! persisted user data under `~/.config` and NEXUS must keep reading them.
 
+/// Compile-time installed identity, shared with the agent lifecycle's sealed receipt store.
+/// The Windows tree has a contributor override; this build has one personal identity.
+pub(crate) const APP_ID: &str = "com.nexus.assistant";
+
 pub(crate) fn nexus_data_dir() -> Option<std::path::PathBuf> {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return Some(std::path::PathBuf::from(appdata).join("com.nexus.assistant"));

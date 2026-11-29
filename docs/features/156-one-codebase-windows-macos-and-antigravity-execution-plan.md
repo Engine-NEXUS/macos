@@ -1,8 +1,11 @@
 # 156 — One codebase for Windows and macOS, and how Antigravity does the coding (PLAN ONLY)
 
+> **CORRECTION (2026-11-23) — docs-only, append-only:** this 2026-11-02 plan is retained as history, but its headline "nothing implemented" and its "to build" seam/stub table are stale. The §9 table below is a **Phase 2 (2026-11-05)** results table, not a Phase 3 table (no Phase 3 proven/unproven table exists — fix the `AGENTS.md` pointer accordingly). Verified in current source: `ui_controls` → `ax_mac.rs` (AXUIElement), `ocr_region` → `ocr_mac.rs` (`crate::ocr` via `#[path]`), `tile_windows`/`display_off` → `window_tile.rs` (`pmset displaysleepnow`), `glass_material` → `dyn_windows.rs` (`window_vibrancy::apply_vibrancy`, `NSVisualEffectMaterial::Sidebar`), `launch_app` → real macOS mouse path in `live/commands/mouse.rs` (but the Win-search `launcher.rs` is still Windows-only). `cursor_pos` / `foreground_window` are also real (stage + `macos_foreground.rs`). Remaining gaps: Focus Mode `lower_priority()` (non-Windows returns `None`), adaptive glass luminance, M5 notarisation, M13 provenance, M14 CoreML. The guard-rail row R2 below referenced `macos-port.yml`, which no longer exists: `macos-probe.yml` is a probe, `ci.yml:rust-check-macos` is the gate. Nothing was built, tested or run on a Mac for this correction. Record: `docs/changes/182-macos-parity-docs-correction-and-audit-2026-11-23.md`.
+
 Asked for: research and a plan for making NEXUS work perfectly on a MacBook **from this same repository** (no separate Mac
 repo), with Antigravity doing the editing and coding, and the Windows build staying perfect. **Nothing in this document has been
 implemented. No source file was changed for it.** It builds on `155-macos-parity-audit-and-work-cards.md` (findings M1-M14).
+**[CORRECTION 2026-11-23: this sentence was true on 2026-11-02 but is no longer true — §9 below records implemented and CI-proven Phase 2 work (M1-M4, M12), and later Phase 3 on a real Mac is recorded in `AGENTS.md`. The plan text is kept as history, not as current status.]**
 
 ## 0. Where things stand (2026-11-02)
 
@@ -40,6 +43,8 @@ Today OS differences are spread over ~60 files as inline `cfg` blocks and stubs 
 | `launch_app()` | registry + Win-search | `open -a` / bundle id | stub |
 | `glass_material()` | DWM + screenshot blur | `window-vibrancy` (already a dependency) | none |
 
+**Status of this stub table (CORRECTION 2026-11-23):** several rows were accurate on 2026-11-02 but are now implemented — `ui_controls()` (Ghost grounding) is real via `ax_mac.rs` + `screen.rs::unix_extra::list_actionables()`; `ocr_region()` is real via `ocr_mac.rs` mounted as `crate::ocr`; `tile_windows()`/`display_off()` are real via `window_tile.rs`'s macOS adapter and `pmset displaysleepnow`; `glass_material()` is real via `dyn_windows.rs::apply_vibrancy` (`NSVisualEffectMaterial::Sidebar`, fixed `Active` state); `launch_app()`'s mouse half is real in `live/commands/mouse.rs` while `live/commands/launcher.rs` Win-search open is still Windows-only; `cursor_pos()` and `foreground_window()` are real (stage cursor + `macos_foreground.rs`). Still stubs/gaps: `lower_priority()` (Focus Mode, `focus_throttle.rs` non-Windows `None`/empty) and adaptive luminance-driven glass. The `platform/` seam itself was **not** built as a big refactor — implementations landed behind per-file `cfg` gates instead.
+
 Callers use `platform::cursor_pos()` and never mention an OS. **Migration is incremental ("strangler")**: the seam is
 introduced the first time a card needs it; existing Windows code moves in by relocation only. No big-bang refactor, because a
 big refactor of a Windows-first 100k-line app is the one thing that could hurt Windows.
@@ -71,7 +76,7 @@ equivalents later (card M13), they are never replaced on Windows.
 | Rail | What it does | Status |
 |---|---|---|
 | R1 Windows CI on every push | `build-windows.yml` and the `ci.yml` Windows jobs must stay green; the owner builds by hand, so CI is the only automatic guard | exists |
-| R2 macOS CI on every push | `macos-port.yml`: `cargo check --lib --target aarch64-apple-darwin`, frontend build, `cargo test --lib` | exists, now triggers on `claude/**` |
+| R2 macOS CI on every push | ~~`macos-port.yml`~~ (historical; file no longer exists): `cargo check --lib --target aarch64-apple-darwin`, frontend build, `cargo test --lib`. **CORRECTION 2026-11-23:** current probe = `.github/workflows/macos-probe.yml` (probe only); current gate = `.github/workflows/ci.yml`, job `rust-check-macos` (`macos-latest`: cargo check default/mock-wake/shipped features, `cargo test --lib`). | gate exists in `ci.yml`; probe is separate |
 | R3 Linux CI | `ci.yml` Ubuntu jobs; catches code that accidentally needs a Windows or macOS symbol outside a cfg | exists |
 | R4 Windows-diff gate | a planned script `scripts/check-windows-untouched.mjs`: for a card branch, fail if any file under a Windows-only path changed other than by a recorded relocation | **new, to build first** |
 | R5 Seam gate | a planned script: fail if `windows::`, `winreg`, `uiautomation` or macOS framework symbols appear outside files/blocks gated for that OS | **new** |
@@ -217,7 +222,9 @@ in `try`); the polite-quit script works against a real TextEdit.
 Test-reliability lesson: real-time `sleep` margins flaked twice on the loaded macOS runner (a 250 ms sleep overshot a 400 ms timeout).
 Prefer moving the clock (`Instant::now() - d`) over waiting.
 
-Not done / next: M5 notarisation notes, M6 Accessibility (AXUIElement) grounding, M8 Vision OCR, M7 launcher + mouse, M9 tiling,
+Not done / next (2026-11-05 snapshot, retained for history): M5 notarisation notes, M6 Accessibility (AXUIElement) grounding, M8 Vision OCR, M7 launcher + mouse, M9 tiling,
 M10 glass, M11 Focus Mode, M13 `nexus start` on macOS, M14 CoreML. Still open: unit tests that launch real apps on a developer Mac;
 the Antigravity/OpenCode review (`docs/testing/antigravity-cross-check-macos-compile-fixes.md`, not run: neither tool exists in the cloud
 session) and it does not yet cover the Phase 2 changes.
+
+**CORRECTION (2026-11-23) — current status of that list:** M6 (AX grounding, `ax_mac.rs`), M8 (Vision OCR, `ocr_mac.rs`), M9 (tiling + display off, `window_tile.rs`) and M10 (sidebar blur, `dyn_windows.rs::apply_vibrancy`) are **implemented** in source; M7 is **mostly implemented** (real macOS mouse path in `live/commands/mouse.rs`, AX press/focus verify) — only the Win-search `live/commands/launcher.rs` half remains Windows-only. Also implemented since: M3/M4 (see §9) and the Phase 3 real-Mac runs recorded in `AGENTS.md`. **Still genuinely open:** M5 signing/notarisation (no signed/notarised artifact; `release.yml` supplies Apple secrets but nothing was built here), M11 Focus Mode throttling (`focus_throttle.rs` non-Windows returns `None`), M13 `nexus start` provenance (`nexus.mjs`/`run.ps1` only warn on stale builds on any OS, they do not refuse), M14 CoreML execution provider, adaptive glass luminance, and live Hand Mode input injection on macOS (`hand/mod.rs::live_supported()` = `cfg!(windows)`). This §9 table is **Phase 2 only**; there is no Phase 3 proven/unproven table.

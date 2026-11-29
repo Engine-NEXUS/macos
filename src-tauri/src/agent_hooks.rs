@@ -1147,6 +1147,8 @@ pub struct ParsedEvent {
     pub source: Option<TailSource>,
     /// The folder the agent works in, when its hook says (`cwd`, or the first of Antigravity's `workspacePaths`).
     pub cwd: Option<String>,
+    /// Stable session/execution identity from the hook payload, used by the lifecycle registry.
+    pub identity: crate::agent_lifecycle::Identity,
 }
 
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -1295,7 +1297,23 @@ pub fn parse_event(query: &str, body: &str) -> Option<ParsedEvent> {
             .map(String::from)
     });
     let cwd = cwd.or_else(|| form_value(body, "cwd")).filter(|c| !c.trim().is_empty());
-    Some(ParsedEvent { agent, kind, tail, info, source, cwd })
+    let field = |names: &[&str]| -> Option<String> {
+        names.iter().find_map(|name| json.as_ref().and_then(|v| v.get(*name)).and_then(|v| v.as_str()))
+            .filter(|v| !v.is_empty() && v.len() <= 512 && !v.chars().any(char::is_control))
+            .map(str::to_string)
+    };
+    let identity = crate::agent_lifecycle::Identity {
+        // Transcript paths are often Stop-only; using them as sessions would strand a legacy Start in another scope.
+        session: field(&["session_id", "sessionID", "thread-id", "conversation_id", "conversationId", "trajectory_id", "trajectoryId"]),
+        // Antigravity's invocation ids must not be mistaken for outer task executions.
+        execution: if agent == Agent::Antigravity { None } else { field(&["execution_id", "executionID", "turn_id", "turn-id"]) },
+        event: field(&["event_id", "eventID"]),
+        owned_watch: query_value(query, "watch")
+            .filter(|v| !v.is_empty() && v.len() <= 80 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+            .map(str::to_string)
+            .or_else(|| field(&["nexus_watch_id"])),
+    };
+    Some(ParsedEvent { agent, kind, tail, info, source, cwd, identity })
 }
 
 static CWDS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -1941,7 +1959,9 @@ mod tests {
 
     #[test]
     fn the_endpoint_accepts_only_an_authorised_known_agent_and_event() {
-        let ev = |agent, kind| Some(ParsedEvent { agent, kind, tail: None, info: StopInfo::default(), source: None, cwd: None });
+        let ev = |agent, kind| Some(ParsedEvent { agent, kind, tail: None, info: StopInfo::default(), source: None, cwd: None,
+            identity: crate::agent_lifecycle::Identity::default(),
+        });
         // new script: agent and event in the URL
         assert_eq!(route_event(true, "agent=claude&event=stop", ""), (202, r#"{"ok":true}"#, ev(Agent::Claude, EventKind::Stop)));
         assert_eq!(route_event(true, "agent=codex&event=notification", "{}").2, ev(Agent::Codex, EventKind::Notification));
@@ -2648,7 +2668,7 @@ await hooks.event({ event: { type: "session.idle", properties: { sessionID: "roo
     }
 
     fn transcript_event(raw: &str) -> ParsedEvent {
-        ParsedEvent { agent: Agent::Antigravity, kind: EventKind::Stop, tail: None, info: StopInfo::default(), source: Some(TailSource::Transcript(raw.to_string())), cwd: None }
+        ParsedEvent { agent: Agent::Antigravity, kind: EventKind::Stop, tail: None, info: StopInfo::default(), source: Some(TailSource::Transcript(raw.to_string())), cwd: None, identity: crate::agent_lifecycle::Identity::default() }
     }
 
     #[test]
@@ -2773,7 +2793,9 @@ await hooks.event({ event: { type: "session.idle", properties: { sessionID: "roo
         let dir = tmp("aider_cwd");
         let history = "# aider chat started at 2026-10-19 10:00:00\n\n> Model: x\n\n#### add a retry\n\nI added a retry loop.\n\n> Applied edit to a.py\n\n#### now run the tests\n\nAll 4 tests passed.\n\n> Tokens: 1k sent\n";
         std::fs::write(dir.join(".aider.chat.history.md"), history).unwrap();
-        let mk = |cwd: String| ParsedEvent { agent: Agent::Aider, kind: EventKind::Stop, tail: None, info: StopInfo::default(), source: Some(TailSource::AiderCwd(cwd)), cwd: None };
+        let mk = |cwd: String| ParsedEvent { agent: Agent::Aider, kind: EventKind::Stop, tail: None, info: StopInfo::default(), source: Some(TailSource::AiderCwd(cwd)), cwd: None,
+            identity: crate::agent_lifecycle::Identity::default(),
+        };
         let mut ev = mk(dir.display().to_string());
         resolve_tail_with(&mut ev, Some(&dir));
         assert_eq!(ev.tail.as_deref(), Some("All 4 tests passed."));

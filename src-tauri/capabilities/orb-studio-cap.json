@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "orb-studio-cap",
+  "description": "Capabilities for the NEXUS Orb Studio window (orb morphology customization): invoke-only commands, close, and event emit/listen.",
+  "windows": ["orb-studio"],
+  "permissions": [
+    "core:default",
+    "core:event:allow-emit",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-close"
+  ]
+}

@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "settings-sidebar-cap",
-  "description": "Capabilities for the companion HUD window (calibration pill) — event listening for backdrop + glass hitboxes.",
-  "windows": ["companion-hud"],
+  "description": "Capabilities for the calibration toolbar window (companion HUD / calibration pill, loaded from companion-hud.html) — event listening for backdrop + glass hitboxes.",
+  "windows": ["calibrate-toolbar"],
   "permissions": [
     "core:default",
     "core:event:allow-emit",

@@ -236,6 +236,10 @@ mod voice_profile_commands {
                 enrolled: false,
                 num_clips: 0,
                 threshold: voice_profile::DEFAULT_THRESHOLD,
+                vt_threshold: voice_profile::DEFAULT_THRESHOLD,
+                turn_threshold: voice_profile::DEFAULT_THRESHOLD,
+                model_id: voice_profile::LEGACY_OWW_MODEL_ID.to_string(),
+                embedding_dim: voice_profile::LEGACY_OWW_DIM,
                 created_at: 0,
                 updated_at: 0,
                 wake_variants: vec!["nexus".to_string()],
@@ -249,6 +253,10 @@ mod voice_profile_commands {
             enrolled: profile.is_valid(),
             num_clips: profile.num_clips,
             threshold: profile.threshold,
+            vt_threshold: profile.effective_vt_threshold(),
+            turn_threshold: profile.effective_turn_threshold(),
+            model_id: profile.model_id.clone(),
+            embedding_dim: profile.embedding_dim,
             created_at: profile.created_at,
             updated_at: profile.updated_at,
             wake_variants: profile.wake_variants,
@@ -462,6 +470,10 @@ mod oww_voice_profile_commands {
                 enrolled: false,
                 num_clips: 0,
                 threshold: voice_profile::DEFAULT_THRESHOLD,
+                vt_threshold: voice_profile::DEFAULT_THRESHOLD,
+                turn_threshold: voice_profile::DEFAULT_THRESHOLD,
+                model_id: voice_profile::LEGACY_OWW_MODEL_ID.to_string(),
+                embedding_dim: voice_profile::LEGACY_OWW_DIM,
                 created_at: 0,
                 updated_at: 0,
                 wake_variants: vec!["nexus".to_string()],
@@ -475,6 +487,10 @@ mod oww_voice_profile_commands {
             enrolled: profile.is_valid(),
             num_clips: profile.num_clips,
             threshold: profile.threshold,
+            vt_threshold: profile.effective_vt_threshold(),
+            turn_threshold: profile.effective_turn_threshold(),
+            model_id: profile.model_id.clone(),
+            embedding_dim: profile.embedding_dim,
             created_at: profile.created_at,
             updated_at: profile.updated_at,
             wake_variants: profile.wake_variants,
@@ -482,9 +498,49 @@ mod oww_voice_profile_commands {
         })
     }
 
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct EnrollmentMicRoute {
+        pub device_name: String,
+        pub bluetooth_warning: bool,
+    }
+
+    /// IPC: Check active default mic route and warn (without blocking) on Bluetooth HFP/SCO.
+    #[tauri::command]
+    pub fn check_enrollment_mic_route() -> EnrollmentMicRoute {
+        let (device_name, bluetooth_warning) = crate::wakeword_oww::active_input_device_route();
+        EnrollmentMicRoute {
+            device_name,
+            bluetooth_warning,
+        }
+    }
+
+    /// IPC: Validate a single 16 kHz enrollment clip before accepting it in the wizard.
+    #[tauri::command]
+    pub fn validate_enrollment_clip<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        samples: Vec<f32>,
+    ) -> voice_profile::ClipQualityReport {
+        let res_dir = app.path().resource_dir().ok();
+        let acoustic = crate::acoustic_profile::AcousticProfile::load_or_default(res_dir.as_deref());
+        voice_profile::validate_enrollment_clip(&samples, Some(acoustic.measured_noise_floor_rms))
+    }
+
+    /// IPC: Capture one enrollment clip natively via Rust `cpal` (falls back to WebAudio on `cpal_unavailable`).
+    #[tauri::command]
+    pub async fn record_enrollment_clip_native<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        max_ms: Option<u64>,
+    ) -> Result<Vec<f32>, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::wakeword_oww::record_enrollment_clip_native(&app, max_ms.unwrap_or(4500))
+        })
+        .await
+        .map_err(|e| format!("Enrollment capture task failed: {e}"))?
+    }
+
     /// IPC: Enroll the user's voice for speaker verification.
-    /// Accepts ten audio clips (16kHz mono f32): five enrollment recordings
-    /// and five held-out owner recordings for provisional calibration.
+    /// Accepts 8..=10 audio clips (16kHz mono f32): five enrollment recordings
+    /// and 3..=5 held-out owner recordings for provisional calibration.
     #[tauri::command]
     pub async fn enroll_voice<R: Runtime>(
         app: tauri::AppHandle<R>,
@@ -494,32 +550,45 @@ mod oww_voice_profile_commands {
         if threshold.is_some() {
             return Err("Manual speaker thresholds are no longer supported".to_string());
         }
-        if clips.len() != 10 || clips.iter().any(|clip| {
-            !(16_000..=80_000).contains(&clip.len())
+        if !(8..=10).contains(&clips.len()) || clips.iter().any(|clip| {
+            !(16_000..=128_000).contains(&clip.len())
                 || clip.iter().any(|sample| !sample.is_finite() || sample.abs() > 1.0)
         }) {
-            return Err("Record ten valid 1–5 second clips: five for enrollment and five held out".to_string());
+            return Err("Record 8–10 valid 1–8 second clips: five for enrollment and three to five held out".to_string());
         }
+        let n_clips = clips.len();
         let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let profile_path = voice_profile::resolve_profile_path(&dir);
 
         let resource_dir = app.path().resource_dir().map_err(|e| e.to_string())?;
-        let embeddings = tauri::async_runtime::spawn_blocking(move || {
-            crate::wakeword_oww::enrollment_embeddings(&resource_dir, &clips)
+        let extracted = tauri::async_runtime::spawn_blocking(move || {
+            crate::wakeword_oww::enrollment_embeddings_with_model(&resource_dir, &clips)
         }).await.map_err(|error| format!("Enrollment worker failed: {error}"))?
             .map_err(|error| error.to_string())?;
 
-        if embeddings.len() != 10 {
-            return Err("Could not extract all ten voice embeddings".to_string());
+        if extracted.embeddings.len() != n_clips {
+            return Err("Could not extract all voice embeddings".to_string());
         }
 
-        let calibrated_threshold = voice_profile::calibrate_owner_threshold(&embeddings[..5], &embeddings[5..])
-            .map_err(|e| e.to_string())?;
+        let (vt_thr, turn_thr) = voice_profile::calibrate_dual_thresholds(
+            &extracted.embeddings[..5],
+            &extracted.embeddings[5..],
+            &extracted.embeddings[5..],
+        )
+        .map_err(|e| e.to_string())?;
         // Held-out recordings never enter the stored profile.
         let mut verifier = voice_profile::SpeakerVerifier::for_enrollment(profile_path);
         verifier
-            .enroll(embeddings[..5].to_vec(), calibrated_threshold, vec!["nexus".to_string(), "hey nexus".to_string(), "ok nexus".to_string()])
+            .enroll_with_model(
+                extracted.embeddings[..5].to_vec(),
+                vt_thr,
+                Some(vt_thr),
+                Some(turn_thr),
+                extracted.model_id,
+                extracted.embedding_dim,
+                vec!["nexus".to_string(), "hey nexus".to_string(), "ok nexus".to_string()],
+            )
             .map_err(|e| e.to_string())?;
 
         let captured: Vec<String> = verifier
@@ -527,7 +596,7 @@ mod oww_voice_profile_commands {
             .map(|p| p.wake_variants.clone())
             .unwrap_or_default();
 
-        tracing::info!("Voice profile enrolled (5 clips + 5 held out, threshold {:.2})", calibrated_threshold);
+        tracing::info!("Voice profile enrolled (5 clips + {} held out, threshold {:.2})", n_clips - 5, vt_thr);
         Ok(captured)
     }
 
@@ -1380,24 +1449,40 @@ pub fn active_sidebar_view_for_notify<R: Runtime>(app: &tauri::AppHandle<R>) -> 
     (Some(view), pinned)
 }
 
+/// Gives still-waiting pending content its backdrop; content the sidebar already took stays taken.
+fn attach_backdrop(pending: &mut Option<PendingSidebar>, backdrop: Option<String>) {
+    if let Some(p) = pending.as_mut() {
+        p.backdrop = backdrop;
+    }
+}
+
+/// Stores the alert detail the sidebar reads on mount (see `show_event_detail`).
+fn store_event_detail(payload: &serde_json::Value, backdrop: Option<String>) {
+    let mut pending = PENDING_SIDEBAR.lock().unwrap();
+    *pending = Some(PendingSidebar {
+        // Must not contain the word "coderabbit": that routes the payload to the PR-list panel instead.
+        query: "GitHub alert".to_string(),
+        text: String::new(),
+        backdrop,
+        analysis: Some(payload.clone()),
+        confirmation: None,
+    });
+}
+
 /// Shows a notification's detail in the existing right-docked sidebar (cold mount reads PENDING_SIDEBAR, a live
 /// window receives `sidebar:analysis`). The payload is built in Rust from validated ledger state.
 pub async fn show_event_detail<R: Runtime>(app: tauri::AppHandle<R>, payload: serde_json::Value) -> Result<(), String> {
     let window_existed = app.get_webview_window("sidebar").is_some();
     use crate::notify_hub::{DETAIL_DOCK, DETAIL_VIEW};
+    // The content must be waiting BEFORE a cold sidebar window exists: a fresh window reads it once on mount, and
+    // capturing the backdrop takes a few hundred ms, so storing it afterwards let the window mount first and show an
+    // empty sidebar (the click opened the panel but the alert never appeared). The backdrop is added once captured.
+    store_event_detail(&payload, None);
     let prep = prepare_sidebar(&app, DETAIL_VIEW, Some(DETAIL_DOCK)).await?;
     let backdrop = capture_and_emit_backdrop(&app, &prep);
-    {
-        let mut pending = PENDING_SIDEBAR.lock().unwrap();
-        *pending = Some(PendingSidebar {
-            // Must not contain the word "coderabbit": that routes the payload to the PR-list panel instead.
-            query: "GitHub alert".to_string(),
-            text: String::new(),
-            backdrop,
-            analysis: Some(payload.clone()),
-            confirmation: None,
-        });
-    }
+    // Add the backdrop only if the window has not already taken the content (it is cleared on read); storing it again
+    // here would leave a stale alert to appear in the next cold sidebar.
+    attach_backdrop(&mut PENDING_SIDEBAR.lock().unwrap(), backdrop);
     finish_sidebar(&app, &prep.win, DETAIL_VIEW, Some(DETAIL_DOCK))?;
     spawn_sidebar_live_blur(&app, &prep.win);
     if window_existed {
@@ -1960,6 +2045,74 @@ pub struct NexusSettings {
     /// Notice command sequences the user repeats and offer to save them as a one-phrase routine.
     #[serde(default = "default_memcore")]
     pub memcore_routines: bool,
+    /// Run multi-step workflows ("check the email and send ... on WhatsApp") for real. Off: the router only logs what it would do.
+    #[serde(default)]
+    pub flows_live: bool,
+    /// Treat "and" between two commands as a step break for workflows ("check the email and send ..."). Off: only "then" / "after that" split.
+    #[serde(default = "default_true")]
+    pub flows_and_split: bool,
+    /// When a reworded sentence touches two workflow areas but the local router cannot place it, ask the user's own
+    /// cloud model (Groq/Gemini key) which workflow it means. Only the sentence is sent; its answer is checked against it.
+    #[serde(default)]
+    pub flows_cloud_chooser: bool,
+
+    // ── Windows settings parity (2026-11-23) ───────────────────────────────
+    /// Activity -> orb design (`idle`, `listening`, `thinking`, ... -> `breathing`, `working`, ...).
+    /// Empty = the built-in mapping. Unknown ids are ignored by the frontend.
+    #[serde(default)]
+    pub orb_designs: std::collections::HashMap<String, String>,
+    /// Smart pause hold: milliseconds to wait when a command ends on an unfinished connector.
+    /// Default 3000 ms. 0 = disabled. Clamped 0..=6000.
+    #[serde(default = "default_turn_hold_ms")]
+    pub turn_hold_ms: u32,
+    /// Agent Island: show running coding agents as logos at the top of the screen, with live tracking and Allow / Deny
+    /// cards (agent_monitor.rs). Also keeps the screen awake while an agent works.
+    #[serde(default = "default_memcore")]
+    pub agent_monitor: bool,
+    /// Hovering the island's pill opens the full island.
+    #[serde(default = "default_memcore")]
+    pub agent_monitor_hover: bool,
+    /// What happens to the screen once every agent is done: "stay-awake" or "blank".
+    #[serde(default = "default_agent_monitor_display")]
+    pub agent_monitor_display: String,
+    /// A return after at least this many minutes away gets a spoken welcome-back summary.
+    #[serde(default = "default_agent_monitor_welcome_after_min")]
+    pub agent_monitor_welcome_after_min: u32,
+    /// Find the coding agents installed on this laptop and connect them to NEXUS by itself (agent_autohook.rs).
+    #[serde(default = "default_memcore")]
+    pub agent_auto_hook: bool,
+    /// Leave an agent off the island while its window is on screen and mostly visible.
+    #[serde(default = "default_true")]
+    pub agent_island_hide_watched: bool,
+    /// Size of the island, 0.75 to 1.5 (1.0 is the default). Clamped wherever it is read.
+    #[serde(default = "default_agent_island_scale")]
+    pub agent_island_scale: f64,
+    /// Local listener that coding-agent hooks and webhooks post to. Read at startup (restart to apply).
+    #[serde(default = "default_true")]
+    pub webhook_listener: bool,
+    /// Keeps the screen awake while a request or Ghost task runs. Read at startup (restart to apply).
+    #[serde(default = "default_true")]
+    pub keep_awake_poller: bool,
+    /// Warms local speech recognition ~20 s after boot. Read at startup (restart to apply).
+    #[serde(default = "default_true")]
+    pub stt_prewarm: bool,
+    /// Show the five-second NEXUS toast window for alerts (default on); the native toast is the fallback only.
+    #[serde(default = "default_memcore")]
+    pub notify_toast: bool,
+    /// What the toast may show of private content: "normal", "private" (default) or "hidden".
+    #[serde(default = "default_notify_privacy")]
+    pub notify_privacy: String,
+    /// Continuation window in seconds (5..=120, default 25).
+    #[serde(default = "default_continuation_window_secs")]
+    pub continuation_window_secs: u64,
+    /// Follow-up listening window in seconds after NEXUS speaks (0 = off, clamp 0..=20, default 6).
+    /// Distinct from the multi-flow `SLOT_TTL` (90 s) in flows/live.rs.
+    #[serde(default = "default_follow_up_window_secs")]
+    pub follow_up_window_secs: u32,
+    /// Barge-in without wake word while NEXUS is speaking: duck TTS and listen.
+    #[serde(default = "default_true")]
+    pub barge_in_no_wake: bool,
+
     /// Unattended shutdown after a watched coding session ends perfectly: "off" (default; nothing is ever powered off
     /// by itself), "dry" (practice: says what it would do, never does it) or "on" (a 30 second cancellable countdown).
     /// Anything else is read as "off". Changed by voice ("allow unattended shutdown").
@@ -2039,6 +2192,114 @@ fn default_music_player() -> String {
 
 fn default_watch_power() -> String {
     "off".to_string()
+}
+
+pub const DEFAULT_TURN_HOLD_MS: u32 = 3000;
+
+fn default_turn_hold_ms() -> u32 {
+    DEFAULT_TURN_HOLD_MS
+}
+
+fn default_continuation_window_secs() -> u64 {
+    25
+}
+
+pub const DEFAULT_FOLLOW_UP_WINDOW_SECS: u32 = 6;
+
+fn default_follow_up_window_secs() -> u32 {
+    DEFAULT_FOLLOW_UP_WINDOW_SECS
+}
+
+/// Read the `turnHoldMs` setting (default 3000, 0 = disabled, clamp 0..=6000).
+pub fn read_turn_hold_ms<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u32 {
+    let Ok(dir) = app.path().app_data_dir() else { return DEFAULT_TURN_HOLD_MS; };
+    std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|j| j.get("turnHoldMs").or_else(|| j.get("turn_hold_ms")).and_then(|v| v.as_u64()))
+        .map(|v| (v as u32).min(6000))
+        .unwrap_or(DEFAULT_TURN_HOLD_MS)
+}
+
+/// Read the `bargeInNoWake` setting (default true).
+pub fn read_barge_in_no_wake<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    let Ok(dir) = app.path().app_data_dir() else { return true; };
+    std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .and_then(|j| j.get("bargeInNoWake").or_else(|| j.get("barge_in_no_wake")).and_then(|v| v.as_bool()))
+        .unwrap_or(true)
+}
+
+/// Read the continuationWindowSecs setting (clamped 5..=120, default 25).
+pub fn read_continuation_window_secs<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u64 {
+    let Ok(dir) = app.path().app_data_dir() else { return 25; };
+    let Ok(content) = std::fs::read_to_string(dir.join("settings.json")) else { return 25; };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { return 25; };
+    json.get("continuationWindowSecs")
+        .or_else(|| json.get("continuation_window_secs"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(5, 120))
+        .unwrap_or(25)
+}
+
+/// Read the followUpWindowSecs setting (0 = off, clamp 0..=20, default 6).
+pub fn read_follow_up_window_secs<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u32 {
+    let Ok(dir) = app.path().app_data_dir() else { return DEFAULT_FOLLOW_UP_WINDOW_SECS };
+    let Ok(content) = std::fs::read_to_string(dir.join("settings.json")) else { return DEFAULT_FOLLOW_UP_WINDOW_SECS };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else { return DEFAULT_FOLLOW_UP_WINDOW_SECS };
+    json.get("followUpWindowSecs")
+        .or_else(|| json.get("follow_up_window_secs"))
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).clamp(0, 20))
+        .unwrap_or(DEFAULT_FOLLOW_UP_WINDOW_SECS)
+}
+
+/// IPC: follow-up listening window used by the frontend's follow-up timer.
+#[tauri::command]
+pub fn follow_up_window_secs<R: Runtime>(app: tauri::AppHandle<R>) -> u32 {
+    read_follow_up_window_secs(&app)
+}
+
+/// Send the sidebar behind other windows ("back") or raise it again ("front"/"top").
+/// Windows additionally does a SetWindowPos HWND_BOTTOM/HWND_TOPMOST z-order change; Tauri's
+/// `set_always_on_top` is the portable part and is all macOS needs (no global shortcuts are
+/// disarmed here — macOS has no `sidebar_keys` module).
+#[tauri::command]
+pub fn set_sidebar_depth<R: Runtime>(app: tauri::AppHandle<R>, depth: String) -> Result<(), String> {
+    let back = match depth.trim().to_lowercase().as_str() {
+        "back" | "behind" => true,
+        "front" | "top" | "topmost" => false,
+        other => return Err(format!("unknown depth '{other}'")),
+    };
+    if let Some(win) = app.get_webview_window("sidebar") {
+        let _ = win.set_always_on_top(!back);
+        tracing::info!("[SIDEBAR] depth {}", if back { "back" } else { "front" });
+    } else {
+        tracing::info!("[SIDEBAR] depth {}: no sidebar window open", if back { "back" } else { "front" });
+    }
+    Ok(())
+}
+
+fn default_agent_monitor_display() -> String {
+    "stay-awake".to_string()
+}
+
+fn default_agent_monitor_welcome_after_min() -> u32 {
+    0 // 0 = "While you were away" only after the PC slept
+}
+
+// TODO(agent-island): replace with `crate::agent_island::DEFAULT_SCALE` when the island port lands.
+// Windows defines the same value at WINDOWS/src-tauri/src/agent_island.rs:41; a local const keeps
+// settings parity without pulling in a module that does not exist in this tree yet.
+const DEFAULT_AGENT_ISLAND_SCALE: f64 = 0.75;
+
+fn default_agent_island_scale() -> f64 {
+    DEFAULT_AGENT_ISLAND_SCALE
+}
+
+fn default_notify_privacy() -> String {
+    "private".to_string()
 }
 
 fn default_memcore() -> bool {
@@ -2356,6 +2617,26 @@ impl Default for NexusSettings {
             memcore_profile: default_memcore(),
             memcore_account_seed: default_memcore(),
             memcore_routines: default_memcore(),
+            flows_live: false,
+            flows_and_split: true,
+            flows_cloud_chooser: false,
+            orb_designs: std::collections::HashMap::new(),
+            turn_hold_ms: DEFAULT_TURN_HOLD_MS,
+            agent_monitor: true,
+            agent_monitor_hover: true,
+            agent_monitor_display: default_agent_monitor_display(),
+            agent_monitor_welcome_after_min: default_agent_monitor_welcome_after_min(),
+            agent_auto_hook: default_memcore(),
+            agent_island_hide_watched: true,
+            agent_island_scale: default_agent_island_scale(),
+            webhook_listener: true,
+            keep_awake_poller: true,
+            stt_prewarm: true,
+            notify_toast: true,
+            notify_privacy: default_notify_privacy(),
+            continuation_window_secs: default_continuation_window_secs(),
+            follow_up_window_secs: DEFAULT_FOLLOW_UP_WINDOW_SECS,
+            barge_in_no_wake: true,
             memcore_review: false,
             watch_power: default_watch_power(),
             wake_sound: true,
@@ -2688,6 +2969,29 @@ pub fn settings_patch<R: Runtime>(
     let merged = apply_settings_patch(&current, &patch)?;
     let voice_lock_change = patch.get("speakerVerification").and_then(serde_json::Value::as_bool);
     save_settings_with_voice_intent(app, merged, voice_lock_change)
+}
+
+/// Features page "Run full check": the same audit that runs at startup, returned as rows (OK / WARN / FAIL).
+#[tauri::command]
+pub async fn run_system_audit<R: Runtime>(app: tauri::AppHandle<R>) -> Result<crate::diagnostics::FullSystemAuditReport, String> {
+    use tauri::Manager;
+    let dir = app.path().app_data_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || crate::diagnostics::run_full_system_audit(dir.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Features page test button for notifications: runs one `notify_selftest` scenario through the real pipeline.
+/// Only the fixed scenario names are accepted; nothing touches a provider or credentials.
+#[tauri::command]
+pub fn notify_test<R: Runtime>(app: tauri::AppHandle<R>, scenario: String) -> Result<String, String> {
+    let (_, s, expect) = crate::notify_selftest::SCENARIOS
+        .iter()
+        .find(|(n, _, _)| *n == scenario)
+        .ok_or_else(|| format!("unknown scenario '{scenario}'"))?;
+    let s = *s;
+    std::thread::spawn(move || crate::notify_selftest::run(&app, s));
+    Ok((*expect).to_string())
 }
 
 #[cfg(test)]

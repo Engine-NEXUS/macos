@@ -12,6 +12,7 @@ import { HandOverlay } from "./HandOverlay";
 import { NotifyExpand } from "./NotifyExpand";
 import { BackgroundTaskChip } from "./BackgroundTaskChip";
 import { CaptionLiveRegion } from "./CaptionLiveRegion";
+import { ReminderRoll } from "./ReminderRoll";
 import { initThemeSync } from "../sidebar/theme";
 
 initThemeSync(); // Light/Dark follows the Command Hub setting (orb, callouts)
@@ -382,6 +383,7 @@ function StageApp() {
       <ResponseCaption />
       <LiveCaption />
       <CaptionLiveRegion />
+      <ReminderRoll />
     </div>
   );
 }

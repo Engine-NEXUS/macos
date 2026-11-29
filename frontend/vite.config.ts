@@ -65,6 +65,8 @@ export default defineConfig({
         stage: resolve(__dirname, "stage.html"),
         companionHud: resolve(__dirname, "companion-hud.html"),
         orbStudio: resolve(__dirname, "orb-studio.html"),
+        agentIsland: resolve(__dirname, "agent-island.html"),
+        notifyToast: resolve(__dirname, "notify-toast.html"),
         hand: resolve(__dirname, "hand.html"),
         // caption-showcase / pebble-showcase / caption-tuner are design playgrounds: the Vite dev
         // server still serves them on demand, but they are not shipped in the release bundle.

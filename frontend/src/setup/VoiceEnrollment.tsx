@@ -1,11 +1,14 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ENROLLMENT_PHRASES, enrollmentDelay, withEnrollmentMicrophone } from "./enrollmentSession";
 
 /**
  * Voice Enrollment component for the NEXUS setup page.
  *
- * Records five enrollment clips and five held-out calibration clips.
+ * Records five varied trigger+command enrollment clips and five held-out
+ * calibration clips, preferring native Rust `cpal` capture (with WebAudio fallback)
+ * and validating each phrase immediately for SNR, clipping, and dead-mic issues.
  *
  * The voice profile is stored locally and never leaves the device.
  * Voice Lock remains off until the user enables it after enrollment.
@@ -15,12 +18,47 @@ interface VoiceProfileStatus {
   enrolled: boolean;
   num_clips: number;
   threshold: number;
+  vt_threshold?: number;
+  turn_threshold?: number;
+  model_id?: string;
+  embedding_dim?: number;
   created_at: number;
   updated_at: number;
 }
 
+interface EnrollmentMicRoute {
+  device_name: string;
+  bluetooth_warning: boolean;
+}
+
+interface ClipQualityReport {
+  ok: boolean;
+  reason: string;
+  duration_s: number;
+  active_speech_s: number;
+  snr_db: number;
+  peak: number;
+  max_zero_run: number;
+}
+
 const NUM_CLIPS = ENROLLMENT_PHRASES.length;
-const CLIP_DURATION_MS = 3000; // 3 seconds per clip
+const CLIP_DURATION_MS = 3800; // Fallback WebAudio timer when native cpal VAD isn't active
+const MAX_RETRIES_PER_PHRASE = 3;
+
+function qualityMessage(reason: string): string {
+  switch (reason) {
+    case "dead_mic_zeros":
+      return "Microphone delivered silence. Check your mic input and try again.";
+    case "clipped_audio":
+      return "Too loud / distorted. Step back slightly and say it again.";
+    case "low_snr":
+      return "Room noise was too high. Speak clearly closer to the mic.";
+    case "too_quiet_or_short":
+      return "Didn't catch enough speech. Say the full sentence clearly.";
+    default:
+      return "Clip check failed. Please repeat the sentence.";
+  }
+}
 
 export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled: boolean) => void } = {}) {
   const [status, setStatus] = useState<VoiceProfileStatus | null>(null);
@@ -28,6 +66,9 @@ export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled
   const [currentClip, setCurrentClip] = useState(0);
   const [recording, setRecording] = useState(false);
   const [countdown, setCountdown] = useState(0);
+  const [liveLevel, setLiveLevel] = useState(0);
+  const [micRoute, setMicRoute] = useState<EnrollmentMicRoute | null>(null);
+  const [retryHint, setRetryHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -127,7 +168,30 @@ export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled
     audioCtxRef.current = null;
   }, []);
 
-  // One native pause covers countdowns, all ten clips, and profile processing.
+  // Record one clip: try native Rust cpal+VAD first (matches runtime DSP),
+  // falling back to WebAudio getUserMedia if native wake stream is unavailable.
+  const recordClipWithFallback = useCallback(async (signal: AbortSignal): Promise<Float32Array> => {
+    try {
+      const nativeSamples = await invoke<number[]>("record_enrollment_clip_native", { maxMs: 4500 });
+      signal.throwIfAborted();
+      return new Float32Array(nativeSamples);
+    } catch (nativeErr) {
+      const msg = String(nativeErr);
+      if (!msg.includes("cpal_unavailable")) {
+        throw nativeErr;
+      }
+      // Native wake stream not active — fall back to browser capture (with baton pause)
+      return await withEnrollmentMicrophone(
+        signal,
+        () => invoke("pause_wakeword").catch(() => undefined),
+        () => recordClip(signal),
+        stopMicrophone,
+        () => invoke("resume_wakeword").catch(() => undefined),
+      );
+    }
+  }, [recordClip, stopMicrophone]);
+
+  // Capture all 10 clips with immediate per-phrase SNR/clipping validation + retry
   const handleEnroll = useCallback(async () => {
     if (enrollmentRef.current) return;
     const controller = new AbortController();
@@ -136,50 +200,80 @@ export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled
     setEnrolling(true);
     setError(null);
     setSuccess(null);
+    setRetryHint(null);
     setCurrentClip(0);
+    setLiveLevel(0);
 
+    let unlistenRms: (() => void) | undefined;
     try {
-      await withEnrollmentMicrophone(signal,
-        () => invoke("pause_wakeword"),
-        async () => {
-          const collectedClips: Float32Array[] = [];
-          for (let i = 0; i < NUM_CLIPS; i++) {
-            signal.throwIfAborted();
-            setCurrentClip(i + 1);
-            for (let c = 3; c > 0; c--) {
-              setCountdown(c);
-              await enrollmentDelay(1000, signal);
-            }
-            setCountdown(0);
-            setRecording(true);
-            collectedClips.push(await recordClip(signal));
-            setRecording(false);
-            await enrollmentDelay(500, signal);
-          }
+      const route = await invoke<EnrollmentMicRoute>("check_enrollment_mic_route").catch(() => null);
+      if (mountedRef.current && route) setMicRoute(route);
+      unlistenRms = await listen<number>("enrollment:rms", (ev) => {
+        if (mountedRef.current) setLiveLevel(Math.max(0, Math.min(1, ev.payload)));
+      });
+
+      const collectedClips: Float32Array[] = [];
+      for (let i = 0; i < NUM_CLIPS; i++) {
+        signal.throwIfAborted();
+        setCurrentClip(i + 1);
+        setRetryHint(null);
+
+        let acceptedClip: Float32Array | null = null;
+        for (let attempt = 1; attempt <= MAX_RETRIES_PER_PHRASE; attempt++) {
           signal.throwIfAborted();
-          await invoke("enroll_voice", {
-            clips: collectedClips.map((clip) => Array.from(clip)),
-            threshold: null,
+          for (let c = attempt === 1 ? 2 : 1; c > 0; c--) {
+            setCountdown(c);
+            await enrollmentDelay(800, signal);
+          }
+          setCountdown(0);
+          setRecording(true);
+          const candidate = await recordClipWithFallback(signal);
+          setRecording(false);
+          setLiveLevel(0);
+
+          const report = await invoke<ClipQualityReport>("validate_enrollment_clip", {
+            samples: Array.from(candidate),
           });
-        },
-        stopMicrophone,
-        () => invoke("resume_wakeword"),
-      );
+          if (report.ok) {
+            acceptedClip = candidate;
+            setRetryHint(null);
+            break;
+          }
+          if (attempt < MAX_RETRIES_PER_PHRASE) {
+            setRetryHint(`${qualityMessage(report.reason)} (retry ${attempt}/${MAX_RETRIES_PER_PHRASE - 1})`);
+            await enrollmentDelay(600, signal);
+          } else {
+            throw new Error(`Phrase ${i + 1} failed quality check: ${qualityMessage(report.reason)}`);
+          }
+        }
+        if (acceptedClip) {
+          collectedClips.push(acceptedClip);
+        }
+        await enrollmentDelay(350, signal);
+      }
+      signal.throwIfAborted();
+      await invoke("enroll_voice", {
+        clips: collectedClips.map((clip) => Array.from(clip)),
+        threshold: null,
+      });
       if (mountedRef.current) {
-        setSuccess("Profile enrolled with a threshold measured from five held-out clips. Live non-owner trials are still required.");
+        setSuccess("Profile enrolled with a threshold measured from five held-out calibration phrases. Live non-owner trials are still required.");
         await refreshStatus();
       }
     } catch (err) {
       if (mountedRef.current) setError(`Enrollment failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      unlistenRms?.();
       enrollmentRef.current = null;
       if (mountedRef.current) {
         setEnrolling(false);
         setRecording(false);
         setCountdown(0);
+        setLiveLevel(0);
+        setRetryHint(null);
       }
     }
-  }, [recordClip, refreshStatus, stopMicrophone]);
+  }, [recordClipWithFallback, refreshStatus]);
 
   // Delete profile
   const handleDelete = useCallback(async () => {
@@ -212,6 +306,12 @@ export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled
         as prompted. Wake listening is paused throughout enrollment.
       </p>
 
+      {micRoute?.bluetooth_warning && (
+        <div className="setup-error">
+          Bluetooth headset detected ({micRoute.device_name}). Narrowband Bluetooth SCO audio reduces speaker accuracy — switch to your built-in or USB mic if possible.
+        </div>
+      )}
+      {retryHint && <div className="setup-error">{retryHint}</div>}
       {error && <div className="setup-error">{error}</div>}
       {success && <div className="setup-saved">{success}</div>}
 
@@ -251,7 +351,13 @@ export function VoiceEnrollment({ onStatusChange }: { onStatusChange?: (enrolled
             </div>
           ) : recording ? (
             <div className="voice-enroll-recording">
-              🎙️ Say “{ENROLLMENT_PHRASES[currentClip - 1]}” now{currentClip >= 8 ? " from a different distance" : ""}!
+              🎙️ Say “{ENROLLMENT_PHRASES[currentClip - 1]}” now{currentClip >= 8 ? " (from a slightly farther distance)" : ""}!
+              <div className="voice-enroll-bar" style={{ marginTop: 6, height: 6 }}>
+                <div
+                  className="voice-enroll-bar-fill"
+                  style={{ width: `${Math.round(liveLevel * 100)}%`, transition: "width 60ms linear" }}
+                />
+              </div>
             </div>
           ) : (
             <div className="voice-enroll-wait">Processing...</div>

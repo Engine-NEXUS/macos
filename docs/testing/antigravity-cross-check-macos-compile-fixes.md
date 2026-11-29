@@ -1,5 +1,7 @@
 # Antigravity / OpenCode cross-check brief — macOS compile fixes and close-safety fix (commits 76ec071 .. ed1ab93)
 
+> **CORRECTION (2026-11-23, docs-only):** this brief is kept as a historical review artifact. Every `macos-port.yml` mention below refers to the file as it existed at those commits; that file no longer exists. `.github/workflows/macos-probe.yml` is now a **probe** (system / Accessibility command checks), and the actual macOS compile/test **gate** is `.github/workflows/ci.yml`, job `rust-check-macos`. A reviewer today should check `ci.yml:rust-check-macos`, not `macos-port.yml`. No review, build or test was run for this correction.
+
 Purpose: an independent review of the 8-error macOS compile fix, by a different tool than the one that wrote it.
 Status: **NOT RUN.** `agy` is not installed in the cloud session that wrote the fix, so no Antigravity review has happened.
 Run it on the owner's PC in a **separate git worktree** (never in the main working tree: it carries uncommitted owner work).
@@ -20,7 +22,8 @@ If `agy` hangs with `--sandbox` on Windows (a reported issue), run without it.
 
 You are reviewing the commits `76ec071`, `ae364bc` and `ed1ab93` (`git diff 76ec071~1 ed1ab93 -- src-tauri .github`). They change only these files:
 `shortcuts/exec.rs`, `screen_capture_mac.rs`, `live/mod.rs`, `vision.rs`, `browser_url.rs`, `hand/mod.rs`, `command_executor.rs`,
-`action_kernel/paths.rs`, `agent_hooks.rs`, `keep_awake.rs`, `live/state.rs`, `site_probe.rs` (all under `src-tauri/src/`) and `.github/workflows/macos-port.yml`.
+`action_kernel/paths.rs`, `agent_hooks.rs`, `keep_awake.rs`, `live/state.rs`, `site_probe.rs` (all under `src-tauri/src/`) and `.github/workflows/macos-port.yml`
+(**historical filename — now `macos-probe.yml` probe + `ci.yml:rust-check-macos` gate; see correction above**).
 Do NOT edit anything. Report findings only. For each finding give: file:line, severity (blocker / should-fix / note),
 what is wrong, and the evidence you checked. If you cannot verify something, say so instead of guessing.
 
@@ -60,8 +63,8 @@ Check, in this order:
 9. **Test-only changes.** `paths.rs`, `agent_hooks.rs`, `keep_awake.rs`, `live/state.rs`, `site_probe.rs`: confirm each edit only
    changes test code, and that none weakens what the test proves (the timing tests widened their margins; check the assertions
    still distinguish pass from fail).
-10. **CI (`macos-port.yml`).** The test step is no longer `continue-on-error`. Confirm a failing test fails the job and that the
-    summary step always runs.
+10. **CI (historical `macos-port.yml`; now `ci.yml:rust-check-macos`).** The test step is no longer `continue-on-error`. Confirm a failing test fails the job and that the
+    summary step always runs. **[2026-11-23: check the current gate `ci.yml:rust-check-macos`; `macos-port.yml` no longer exists, and `macos-probe.yml` is only a probe.]**
 
 Output a table of findings, then a one-line verdict: SAFE TO MERGE / CHANGES NEEDED.
 

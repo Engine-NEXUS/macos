@@ -28,6 +28,17 @@ jobs:
       - name: Install frontend deps
         run: npm --prefix frontend install
 
+      - name: Ensure local Tauri CLI is installed
+        shell: pwsh
+        run: |
+          $binDir = Join-Path (Get-Location) "frontend/node_modules/.bin"
+          $cli = @("tauri", "tauri.cmd") | ForEach-Object { Join-Path $binDir $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $cli) {
+            Write-Host "Local Tauri CLI not found; (re)installing frontend dependencies..."
+            npm --prefix frontend install
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install the local Tauri CLI" }
+          }
+
       - name: Build frontend
         run: npm --prefix frontend run build
 
@@ -41,6 +52,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_PROVIDER_SHORT_NAME: ${{ secrets.APPLE_PROVIDER_SHORT_NAME }}
         shell: pwsh
         run: pwsh ./scripts/build.ps1 -Target "${{ matrix.target }}" -Bundles "${{ matrix.bundle }}"
 

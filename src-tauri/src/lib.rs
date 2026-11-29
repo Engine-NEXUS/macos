@@ -16,10 +16,20 @@ mod window_manager;
 // Smart Turn end-of-turn model — standalone prototype, not yet wired into capture.
 #[allow(dead_code)]
 pub(crate) mod turn_detect;
+// Turn lifecycle + barge gating (pure modules from Windows 04d698a).
+pub(crate) mod turn_complete;
+pub(crate) mod turn_continue;
+pub(crate) mod turn_pending;
+pub(crate) mod barge_gate;
+pub(crate) mod barge_classify;
 // Silero VAD (Handy-derived) — used by the STT capture loop when "vadSilero" is on.
 pub(crate) mod vad;
 // Phase 8: directed-speech gate for open-mic (ghost hot-mic) turns
 pub(crate) mod directed;
+// Multi-step workflows (data-file flows over typed capabilities); live execution reuses the MCP confirm IPC.
+pub(crate) mod flows;
+// Directions, route follow-ups and leave-by trip reminders (ports the old inline orchestrator runners).
+pub(crate) mod directions;
 // Phase 9: when proactive alerts may speak (breakpoints, urgency, meeting policy)
 pub(crate) mod proactive_policy;
 // Feature 151: event keys — deterministic identity for the notification cooldown brain
@@ -69,6 +79,7 @@ pub mod wake_eval;
 #[cfg(all(feature = "wakeword-oww", not(feature = "mock-wake")))]
 pub mod voice_eval;
 // Phase D: Speaker verification module (voice profile enrollment + cosine similarity)
+pub(crate) mod speaker_encoder;
 pub(crate) mod voice_profile;
 pub(crate) mod capture_audit;
 pub(crate) mod acoustic_profile;
@@ -180,6 +191,15 @@ pub(crate) mod watch_runner;
 pub(crate) mod agent_tracker;
 pub(crate) mod agent_outcomes;
 pub(crate) mod agent_attention;
+pub(crate) mod agent_approval_reply;
+pub(crate) mod agent_watching;
+pub(crate) mod agent_lifecycle;
+pub(crate) mod agent_lifecycle_runtime;
+pub(crate) mod agent_monitor;
+pub(crate) mod agent_island;
+pub(crate) mod agent_autohook;
+pub(crate) mod notify_links;
+pub(crate) mod notify_toast;
 pub(crate) mod repo_review;
 pub(crate) mod pr_screen;
 pub(crate) mod early_hello;
@@ -940,6 +960,8 @@ pub fn run() {
             memcore::resume::start_recorder(app.handle().clone()); // 30 s foreground-window resume points
             memcore::briefing::start_boot_briefing(app.handle().clone()); // once-a-day spoken "where you left off"
             agent_attention::start(app.handle().clone()); // "Codex needs your input, sir" + what happened while you were away
+            agent_autohook::start(app.handle().clone()); // finds installed coding agents and connects them (agentAutoHook)
+            agent_monitor::start(app.handle().clone()); // Agent Island: agent sessions, permission cards, screen hold
             memcore::routines::start_suggester(app.handle().clone()); // offers a routine when it notices a repeated sequence
             memcore::curator::start_curator(app.handle().clone()); // daily idle upkeep: retire unused routines, keep used profile facts
             memcore::review::start_reviewer(app.handle().clone()); // optional, default off: suggests profile facts for approval
@@ -947,6 +969,7 @@ pub fn run() {
             memcore::mailwatch::start(app.handle().clone()); // Gmail history.list watcher (idle until Google is connected)
             memcore::github_watch::start(app.handle().clone()); // GitHub Actions watcher (idle until GitHub token present)
             memcore::deploy_watch::start(app.handle().clone()); // Deploy watcher (idle until deploy tokens present)
+            directions::start(app.handle().clone()); // "remind me to leave for X at 5 pm": checks saved trip reminders once a minute
             memcore::leavewatch::start(app.handle().clone()); // leave-by reminders (needs calendar + Routes key + saved home)
             memcore::leases::start(app.handle().clone()); // temporary action leases (auto-unblock)
             memcore::wa::start(app.handle().clone()); // WhatsApp priority watcher (read-only; off unless memcoreWhatsapp)
@@ -1266,6 +1289,7 @@ pub fn run() {
             network::cancel_session,
             network::close_session,
             orchestrator::orchestrator_process,
+            orchestrator::dictation_active,
             orchestrator::orchestrator_cancel,
             orchestrator::orchestrator_done,
             orchestrator::orchestrator_status,
@@ -1287,6 +1311,14 @@ pub fn run() {
             coderabbit_review::coderabbit_set_context,
             notify_hub::notify_close_event,
             notify_hub::notify_event_ready,
+            notify_hub::notify_list_events,
+            notify_hub::notify_alert_open,
+            notify_hub::notify_alerts_clear,
+            notify_hub::notify_open_external,
+            notify_toast::get_pending_toast,
+            notify_toast::notify_toast_close,
+            notify_toast::notify_toast_fit,
+            notify_toast::notify_toast_click,
             mcp_client::mcp_connect_state,
             stage::stage_show,
             stage::stage_hide,
@@ -1352,6 +1384,15 @@ pub fn run() {
             commands::voice_lock_enabled,
             commands::save_settings,
             commands::settings_patch,
+            commands::follow_up_window_secs,
+            commands::set_sidebar_depth,
+            agent_monitor::agent_approval_decide,
+            agent_island::agent_island_mode,
+            agent_island::agent_island_set_obstacle,
+            agent_island::agent_island_snapshot,
+            agent_island::agent_island_preview,
+            commands::run_system_audit,
+            commands::notify_test,
             commands::export_settings,
             commands::import_settings,
             commands::memory_recall,
@@ -1512,6 +1553,9 @@ pub fn run() {
             live::live_ghost_calibrate,
             // Phase D: OWW voice profile commands (speaker verification)
             commands::get_voice_profile_status,
+            commands::check_enrollment_mic_route,
+            commands::validate_enrollment_clip,
+            commands::record_enrollment_clip_native,
             commands::enroll_voice,
             commands::delete_voice_profile,
             // Selective hitbox registry (live_glass) & Adaptive Luminance commands.

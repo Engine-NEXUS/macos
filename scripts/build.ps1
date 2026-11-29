@@ -12,11 +12,15 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+$provenanceScript = Join-Path $root "scripts/build-provenance.mjs"
 
-# Ensure Cargo bin is in PATH if present
-$cargoBin = "$env:USERPROFILE\.cargo\bin"
-if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
-  $env:PATH = "$cargoBin;$env:PATH"
+# Ensure Cargo bin is in PATH if present. Use platform separators: a literal
+# backslash path and ';' PATH separator silently do nothing on macOS/Linux.
+$cargoBinHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+$cargoBin = Join-Path $cargoBinHome (Join-Path ".cargo" "bin")
+$pathSep = if ($IsWindows -or $env:OS -eq "Windows_NT") { ";" } else { ":" }
+if ($cargoBinHome -and (Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+  $env:PATH = "$cargoBin$pathSep$env:PATH"
 }
 
 # Ensure LIBCLANG_PATH is set (needed for bindgen-based crates on Windows).
@@ -47,19 +51,36 @@ if ($IsWindows -or $env:OS -eq "Windows_NT") {
 Write-Host "==> Installing frontend deps" -ForegroundColor Cyan
 npm --prefix frontend install
 if ($LASTEXITCODE -ne 0) { throw "Frontend dependency install failed" }
-$buildSource = node "$root\scripts\build-provenance.mjs" source
+$buildSource = node $provenanceScript source
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "==> Building frontend" -ForegroundColor Cyan
 npm --prefix frontend run build
 
 Write-Host "==> Building Tauri app" -ForegroundColor Cyan
-if (Get-Command "cargo-tauri" -ErrorAction SilentlyContinue) {
-  $tauriArgs = @("tauri", "build", "--features", "custom-protocol,admin-brain")
-  if ($Target)  { $tauriArgs += "--target"; $tauriArgs += $Target }
-  if ($Bundles) { $tauriArgs += "--bundles"; $tauriArgs += $Bundles }
+
+# Resolve the npm-installed Tauri CLI by absolute path (CI installs
+# @tauri-apps/cli via frontend/package.json). Do NOT rely on PATH.
+$tauriCli = $null
+$cliNames = @("tauri")
+if ($IsWindows -or $env:OS -eq "Windows_NT") { $cliNames = @("tauri.cmd", "tauri") }
+foreach ($cliName in $cliNames) {
+  $candidate = Join-Path $root "frontend/node_modules/.bin/$cliName"
+  if (Test-Path $candidate) { $tauriCli = $candidate; break }
+}
+
+$tauriBuildArgs = @("build", "--features", "custom-protocol,admin-brain")
+if ($Target)  { $tauriBuildArgs += "--target"; $tauriBuildArgs += $Target }
+if ($Bundles) { $tauriBuildArgs += "--bundles"; $tauriBuildArgs += $Bundles }
+
+if ($tauriCli) {
+  Write-Host "==> Using local Tauri CLI: $tauriCli" -ForegroundColor DarkGray
   Push-Location src-tauri
-    cargo @tauriArgs
+    & $tauriCli @tauriBuildArgs
+  Pop-Location
+} elseif (Get-Command "cargo-tauri" -ErrorAction SilentlyContinue) {
+  Push-Location src-tauri
+    cargo tauri @tauriBuildArgs
   Pop-Location
 } else {
   Write-Host "==> Building release binary via Cargo (features: custom-protocol,admin-brain)" -ForegroundColor DarkGray
@@ -71,7 +92,7 @@ if (Get-Command "cargo-tauri" -ErrorAction SilentlyContinue) {
 }
 if ($LASTEXITCODE -ne 0) { throw "Release build failed; build record was not updated" }
 if (-not $Target) {
-  node "$root\scripts\build-provenance.mjs" record $buildSource
+  node $provenanceScript record $buildSource
   if ($LASTEXITCODE -ne 0) { throw "Release identity could not be recorded" }
 }
 

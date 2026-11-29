@@ -19,8 +19,11 @@ were added together with the code they cover.
 | (removed) Piper TTS / `piper-rs` / bundled `espeak-ng-data` | — | — | GPL-3 | Removed 2026-10-05 (change 81) |
 | Memory v2 design (always-on bounded user profile with a hard size cap, add/patch/remove memory edits, approval-gated write review, background review of conversations treated as data, skills-like procedures idea) | `src-tauri/src/memcore/{profile,review,curator,routines,corrections}.rs` | design influence: Hermes Agent by Nous Research (`NousResearch/hermes-agent`, official docs on persistent memory and the memory/skills review); idle consolidation idea from Letta (`letta-ai/letta`, "sleep-time" agents) | MIT (Hermes Agent, per its repository); Apache-2.0 (Letta) | **No source code copied** - re-implemented in Rust on our encrypted store; the review prompt and all text are written independently. Hermes copyright line **not yet verified from source** - confirm before distribution, and keep this row if any prompt wording is ever copied |
 | Test fixture `sapi_open_whatsapp_16k.wav` | `src-tauri/tests/fixtures/` | generated locally with Windows SAPI | n/a | Synthetic speech, test-only |
+| Agent Island permission-reply contract (nothing is allowed without a human click; per-agent stdout shapes; AskUserQuestion answers), approval timing and island state machine | `src-tauri/src/agent_approval_reply.rs`, `src-tauri/src/agent_island.rs`, `src-tauri/src/agent_monitor.rs`, `frontend/src/agent-island/diff.ts` | `Louis-CFM/coucou` `windows/hook/src/reply.rs`, `windows/src/core/diff.ts`, `windows/src-tauri/src/island.rs`, `pipe.rs` | MIT — Copyright (c) 2026 Louis Raillé | Code ported under the MIT notice below. **Not copied:** the names "Coucou"/"Mochi", the character, icons, sounds, `docs/media/` and `design/` (reserved by its `LICENSE-ASSETS.md`). Transport is NEXUS's own token-authenticated webhook |
 
-## MIT licence text (Handy, Silero)
+## MIT licence text (Handy, Silero, coucou)
+
+Coucou: Copyright (c) 2026 Louis Raillé. Same MIT terms as below; the copyright line above applies to the parts ported from `Louis-CFM/coucou`.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the Software without restriction, including without limitation the

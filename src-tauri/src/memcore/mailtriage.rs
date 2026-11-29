@@ -19,7 +19,8 @@ use serde_json::Value;
 use crate::google::types::AlertUrgency;
 use super::selfnames::SelfNames;
 
-#[derive(Debug, Clone, PartialEq)]
+// Debug is implemented manually below so the private `body` extract is never logged.
+#[derive(Clone, PartialEq)]
 pub struct MailMeta {
     pub id: String,
     pub thread_id: String,
@@ -29,6 +30,24 @@ pub struct MailMeta {
     pub snippet: String,
     pub labels: Vec<String>,
     pub date_ms: i64,
+    /// RFC 822 `Message-ID` header (an id-independent way to find this mail in Gmail); empty when absent.
+    pub rfc822_id: String,
+    /// A short plain-text extract of the body (at most `explain::BODY_EXTRACT_CHARS`), filled ONLY for mail
+    /// already triaged as important, held in memory long enough to write one spoken sentence, and never stored
+    /// or logged (`Debug` below hides it). Empty for the metadata poll.
+    pub body: String,
+}
+
+impl std::fmt::Debug for MailMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailMeta")
+            .field("id", &self.id)
+            .field("thread_id", &self.thread_id)
+            .field("from_email", &self.from_email)
+            .field("subject", &self.subject)
+            .field("body", &format_args!("<{} chars, hidden>", self.body.chars().count()))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +149,8 @@ pub fn parse_message_meta(v: &Value) -> Option<MailMeta> {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default(),
         date_ms: v.get("internalDate").and_then(|d| d.as_str()).and_then(|d| d.parse().ok()).unwrap_or(0),
+        rfc822_id: header(v, "Message-ID"),
+        body: String::new(),
     })
 }
 
@@ -454,6 +475,10 @@ pub struct StoredMail {
     /// Which connected account it arrived in.
     #[serde(default)]
     pub account: String,
+    /// The one-sentence explanation (no address, no body, no subject copy) the briefing speaks instead of a quoted subject.
+    /// Empty for mail filed before this existed.
+    #[serde(default)]
+    pub explain: String,
 }
 
 pub fn urgency_str(u: AlertUrgency) -> &'static str {
@@ -496,6 +521,7 @@ pub fn to_stored(t: &Triage, m: &MailMeta, account: &str) -> StoredMail {
         reason: clip(&t.reason, 80),
         ts_ms: m.date_ms,
         account: clip(account, 50),
+        explain: clip(&super::mailwording::explained_text(t, m, None, &super::selfnames::SelfNames::none()).0, 160),
     };
     if serde_json::to_string(&s).map(|j| j.chars().count()).unwrap_or(999) > 480 {
         s.snippet.clear();
@@ -527,6 +553,8 @@ mod tests {
             snippet: snippet.into(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
             date_ms: 1_700_000_000_000,
+            rfc822_id: String::new(),
+            body: String::new(),
         }
     }
 

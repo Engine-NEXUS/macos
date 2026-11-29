@@ -510,6 +510,8 @@ mod tests {
             snippet: String::new(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
             date_ms: date,
+            rfc822_id: String::new(),
+            body: String::new(),
         }
     }
 

@@ -20,7 +20,7 @@
     },
     "security": {
       "csp": "default-src 'self'; connect-src 'self' wss: https: ipc: http://ipc.localhost; media-src 'self' blob: data: https: http:; img-src 'self' data: blob: https: http: asset: *; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; frame-src https://www.google.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:",
-      "capabilities": ["setup-settings-cap", "sidebar-cap", "settings-sidebar-cap", "stage-cap", "hand-cap", "global-shortcut-cap"],
+      "capabilities": ["setup-settings-cap", "sidebar-cap", "settings-sidebar-cap", "stage-cap", "hand-cap", "global-shortcut-cap", "orb-studio-cap"],
       "assetProtocol": { "enable": false }
     },
     "macOSPrivateApi": true
@@ -73,8 +73,6 @@
       }
     },
     "macOS": {
-      "signingIdentity": "Developer ID Application: YOUR_TEAM",
-      "providerShortName": "NEXUS",
       "entitlements": "entitlements.plist",
       "infoPlist": "Info.plist"
     },

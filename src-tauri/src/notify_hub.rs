@@ -89,6 +89,7 @@ pub fn github_event(full_name: &str, fact: &Fact, line: &Line, now: u64) -> Opti
         delivery: Delivery::default(),
         read: ReadState::Unread,
         expires_at_ms: now + EVENT_TTL_MS,
+        hints: Default::default(),
     })
 }
 
@@ -119,7 +120,26 @@ pub fn publish_github_with<R: Runtime>(app: &AppHandle<R>, full_name: &str, fact
         .app_data_dir()
         .map(|d| crate::memcore::flag(&d, "notifyNative", true))
         .unwrap_or(true);
-    let channel = channel_for(toast_on);
+    let dir = tauri::Manager::path(app).app_data_dir().ok();
+    let custom_on = dir.as_ref().map(|d| crate::memcore::flag(d, "notifyToast", true)).unwrap_or(true);
+    // Hybrid delivery: the NEXUS toast window while the owner is present, otherwise the native channel (a history-only
+    // stub on macOS). `shell_state()` is None here: SHQueryUserNotificationState is Windows-only and not portable.
+    let (delivery, reason) = crate::notify_toast::decide_delivery(
+        custom_on,
+        toast_on,
+        crate::proactive_policy::someone_is_here(),
+        crate::notify_toast::shell_state(),
+        ev.provider,
+        ev.status,
+        &read_muted_providers(dir.as_deref()),
+    );
+    tracing::info!("[NOTIFY] delivery={delivery:?} reason={reason}");
+    let privacy = crate::notify_toast::Privacy::parse(&read_setting_str(dir.as_deref(), "notifyPrivacy").unwrap_or_default());
+    let channel = if delivery == crate::notify_toast::Delivery::History {
+        Channel::HistoryOnly
+    } else {
+        channel_for(toast_on)
+    };
     let outcome = {
         let mut h = lock();
         h.ledger.prune(now);
@@ -141,13 +161,35 @@ pub fn publish_github_with<R: Runtime>(app: &AppHandle<R>, full_name: &str, fact
     if channel == Channel::HistoryOnly {
         return;
     }
+    if delivery == crate::notify_toast::Delivery::Custom {
+        if let Some(toast_ev) = lock().ledger.get(&id).cloned() {
+            let app3 = app.clone();
+            let fallback = (id.clone(), title.clone(), preview.clone(), status);
+            tauri::async_runtime::spawn(async move {
+                match crate::notify_toast::show(&app3, &toast_ev, privacy).await {
+                    Ok(()) => tracing::info!("[NOTIFY] NEXUS toast shown for {}", fallback.0),
+                    Err(e) => {
+                        tracing::warn!("[NOTIFY] NEXUS toast failed ({e}); falling back to the native channel");
+                        show_native(&app3, &fallback.0, &fallback.1, &fallback.2, fallback.3);
+                    }
+                }
+            });
+            return;
+        }
+    }
+    show_native(app, &id, &title, &preview, status);
+}
+
+/// The existing native channel. On macOS `notify_native::show` is an Err stub, so an alert that cannot be shown as a
+/// NEXUS toast stays in the ledger's history only — no platform toast is claimed.
+fn show_native<R: Runtime>(app: &AppHandle<R>, id: &str, title: &str, preview: &str, status: Status) {
     // Only failures ask to pass Do Not Disturb; a recovery is good news and can wait. `notifyUrgent` turns it off.
     let urgent_on = tauri::Manager::path(app)
         .app_data_dir()
         .map(|d| crate::memcore::flag(&d, "notifyUrgent", true))
         .unwrap_or(true);
     let urgent = wants_urgent(status, urgent_on);
-    let Some(xml) = toast_xml(&id, &title, &preview, urgent) else {
+    let Some(xml) = toast_xml(id, title, preview, urgent) else {
         return;
     };
     let app2 = app.clone();
@@ -202,6 +244,208 @@ pub async fn activate<R: Runtime>(app: AppHandle<R>, event_id: String) {
     }
 }
 
+/// True when this opaque event id is still in the ledger. A toast click must never invent an alert.
+pub fn has_event(event_id: &str) -> bool {
+    lock().ledger.get(event_id).is_some()
+}
+
+/// Open the real item behind an alert using the typed link ladder (provider URLs are validated by notify_links,
+/// never built from notification text). If no entry can be opened, fall back to the sidebar detail when requested.
+pub async fn open_external<R: Runtime>(app: &AppHandle<R>, event_id: &str, fallback_to_activate: bool) -> Result<(), String> {
+    let ladder = lock().ledger.get(event_id).map(|ev| {
+        crate::notify_links::open_ladder(ev.provider, &ev.target, &ev.hints)
+    });
+    let Some(ladder) = ladder else {
+        return Err("this alert is no longer available".into());
+    };
+    for action in ladder {
+        if let crate::notify_links::OpenAction::Url(url) = action {
+            let allowed = url.starts_with("https://") || url.starts_with("whatsapp://");
+            if allowed && !url.chars().any(|c| c.is_control() || c.is_whitespace()) && open::that(&url).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    if fallback_to_activate {
+        activate(app.clone(), event_id.to_string()).await;
+        Ok(())
+    } else {
+        Err("This alert has no page to open.".into())
+    }
+}
+
+/// A string setting from settings.json (None when unreadable or absent).
+fn read_setting_str(dir: Option<&std::path::Path>, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir?.join("settings.json")).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?.get(key)?.as_str().map(String::from)
+}
+
+/// Provider names muted in settings.json (`notifyMuted`, array or object form). Empty when absent or malformed.
+fn read_muted_providers(dir: Option<&std::path::Path>) -> Vec<String> {
+    let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let arr = val.get("notifyMuted").and_then(|v| v.as_array()).or_else(|| val.as_array());
+    arr.map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase())).collect())
+        .unwrap_or_default()
+}
+
+/// Newest-first copy of the in-memory alert ledger.
+pub fn list_ledger_events() -> Vec<NotifyEvent> {
+    let mut items = lock().ledger.entries().to_vec();
+    items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    items
+}
+
+/// Forget every alert (no persistent alert store on macOS yet).
+pub fn clear_alerts() {
+    lock().ledger.clear();
+}
+
+/// IPC list of recent alerts for the Command Hub, respecting notifyPrivacy.
+#[tauri::command]
+pub fn notify_list_events() -> Vec<Value> {
+    let privacy = crate::notify_toast::Privacy::parse(
+        &crate::app_dirs::nexus_data_dir()
+            .and_then(|d| read_setting_str(Some(&d), "notifyPrivacy"))
+            .unwrap_or_default(),
+    );
+    list_events_with_privacy(privacy)
+}
+
+/// IPC: activate one alert from the Command Hub list.
+#[tauri::command]
+pub async fn notify_alert_open<R: Runtime>(app: AppHandle<R>, event_id: String) -> Result<(), String> {
+    if !has_event(&event_id) {
+        return Err("alert not found in ledger".into());
+    }
+    activate(app, event_id).await;
+    Ok(())
+}
+
+/// IPC: clear all alerts.
+#[tauri::command]
+pub fn notify_alerts_clear() {
+    clear_alerts();
+}
+
+/// IPC: open the real external item. macOS has no per-provider ladder; the validated detail panel is the opener.
+#[tauri::command]
+pub async fn notify_open_external<R: Runtime>(app: AppHandle<R>, event_id: String) -> Result<(), String> {
+    open_external(&app, &event_id, false).await
+}
+
+pub fn list_events_with_privacy(privacy: crate::notify_toast::Privacy) -> Vec<Value> {
+    list_ledger_events()
+        .into_iter()
+        .take(50)
+        .map(|ev| {
+            let (title, preview) = crate::notify_toast::visible_text(privacy, &ev);
+            json!({
+                "eventId": ev.event_id,
+                "provider": crate::notify_toast::label(ev.provider),
+                "icon": crate::notify_toast::icon_id(&ev),
+                "status": match ev.status {
+                    Status::Failed => "failed",
+                    Status::Recovered => "recovered",
+                    Status::Info => "info",
+                },
+                "title": title,
+                "preview": preview,
+                "updatedAtMs": ev.updated_at_ms,
+                "read": ev.read != ReadState::Unread,
+                "spoken": ev.delivery.spoken,
+                "count": ev.occurrences,
+            })
+        })
+        .collect()
+}
+
+/// Record a coding-agent lifecycle receipt as an alert. When the toast channel is available it also shows the NEXUS
+/// toast; otherwise the event stays in the local ledger (history) and speech is driven by `agent_lifecycle_runtime`.
+pub fn publish_agent_task<R: Runtime>(app: &AppHandle<R>, agent: &str, label: &str, cwd: Option<&str>, receipt: &str, text: &str) -> Option<String> {
+    let now = now_ms();
+    let clean = |s: &str| -> String {
+        s.chars().take(60).filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+    };
+    let agent = clean(agent);
+    if agent.is_empty() {
+        return None;
+    }
+    let project = cwd
+        .and_then(|c| std::path::Path::new(c).file_name())
+        .map(|n| clean(&n.to_string_lossy()))
+        .unwrap_or_default();
+    let target = Target::Agent { agent, project };
+    if crate::notify_event::validate_target(&target).is_err() {
+        return None;
+    }
+    let key = entity_key(Provider::Agent, "local", &target, "finished");
+    let source_ref = receipt.to_string();
+    let id = event_id(&key, &source_ref, Status::Info);
+    let ev = NotifyEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: id.clone(),
+        entity_key: key,
+        provider: Provider::Agent,
+        account_id: "local".into(),
+        kind: "finished".into(),
+        status: Status::Info,
+        severity: Severity::Low,
+        occurred_at_ms: now,
+        observed_at_ms: now,
+        updated_at_ms: now,
+        title: crate::notify_event::sanitize_text(text, 120),
+        preview: label.to_string(),
+        privacy: PrivacyClass::Public,
+        target,
+        source_ref: source_ref.clone(),
+        original_source_ref: source_ref,
+        occurrences: 1,
+        delivery: Delivery::default(),
+        read: ReadState::Unread,
+        expires_at_ms: now + EVENT_TTL_MS,
+        hints: Default::default(),
+    };
+    let dir = tauri::Manager::path(app).app_data_dir().ok();
+    let toast_on = dir.as_ref().map(|d| crate::memcore::flag(d, "notifyNative", true)).unwrap_or(true);
+    let custom_on = dir.as_ref().map(|d| crate::memcore::flag(d, "notifyToast", true)).unwrap_or(true);
+    let (delivery, reason) = crate::notify_toast::decide_delivery(
+        custom_on,
+        toast_on,
+        crate::proactive_policy::someone_is_here(),
+        crate::notify_toast::shell_state(),
+        ev.provider,
+        ev.status,
+        &read_muted_providers(dir.as_deref()),
+    );
+    tracing::info!("[NOTIFY] agent delivery={delivery:?} reason={reason}");
+    let privacy = crate::notify_toast::Privacy::parse(&read_setting_str(dir.as_deref(), "notifyPrivacy").unwrap_or_default());
+    let is_new = {
+        let mut h = lock();
+        h.ledger.prune(now);
+        let out = h.ledger.record(ev);
+        if let Ok(Recorded::Created(id) | Recorded::Recovered(id)) = &out {
+            h.ledger.mark_delivered(id, false, false, true);
+        }
+        matches!(out, Ok(Recorded::Created(_) | Recorded::Recovered(_)))
+    };
+    if is_new && delivery == crate::notify_toast::Delivery::Custom {
+        if let Some(toast_ev) = lock().ledger.get(&id).cloned() {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = crate::notify_toast::show(&app, &toast_ev, privacy).await {
+                    tracing::warn!("[NOTIFY] agent toast failed ({e}); alert kept in history");
+                }
+            });
+        }
+    }
+    Some(id)
+}
+
 /// The most recent alert's id (for `nexus notify open`).
 pub fn latest_event_id() -> Option<String> {
     lock().ledger.latest_id().map(str::to_string)
@@ -225,6 +469,9 @@ fn target_rows(t: &Target) -> Vec<Value> {
         Target::Deployment { team, project, deployment_id, .. } => {
             vec![row("Project", format!("{team}/{project}")), row("Deployment", deployment_id.clone())]
         }
+        Target::WhatsApp { chat } => vec![row("Chat", chat.clone())],
+        Target::Calendar { event_id } => vec![row("Event", event_id.clone())],
+        Target::Agent { agent, project } => vec![row("Agent", agent.clone()), row("Project", project.clone())],
     }
 }
 

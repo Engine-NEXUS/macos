@@ -65,11 +65,11 @@ pub fn parse_request(raw: &str) -> Option<WebhookRequest> {
     parse_request_limited(raw, MAX_BODY)
 }
 
-/// Body limit for the request described by `head`: only `/agent-event` may be large.
+/// Body limit for the request described by `head`: agent event and approval payloads may be large.
 fn body_limit(head: &str) -> usize {
     let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
-    if path == "/agent-event" {
+    if path == "/agent-event" || path == "/agent-approval" {
         MAX_AGENT_BODY
     } else {
         MAX_BODY
@@ -143,6 +143,7 @@ fn handle_conn(
     mut stream: std::net::TcpStream,
     token: &str,
     agent_token: &str,
+    mut on_event: Option<&mut dyn FnMut(&crate::agent_hooks::ParsedEvent)>,
 ) -> Option<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -191,6 +192,17 @@ fn handle_conn(
         respond(&mut stream, 200, r#"{"ok":true,"service":"nexus-webhook"}"#);
         return None;
     }
+    if req.path == "/agent-approval" {
+        // A permission request: hold the connection until the island's Allow / Deny (or the wait expires). The
+        // reply is exactly the line the agent expects on stdout; an empty line means "ask in your own terminal".
+        if !(req.method == "POST" && bearer_ok(&req.auth, agent_token)) {
+            respond(&mut stream, 401, r#"{"error":"unauthorized"}"#);
+            return None;
+        }
+        let line = crate::agent_monitor::handle_approval(&req.query, &req.body);
+        respond(&mut stream, 200, &line);
+        return None;
+    }
     if req.path == "/agent-event" {
         // An agent's Stop hook says "claude stopped". Its own token (never the /trigger one), a body of two
         // words, and nothing that can run a command: see agent_hooks.
@@ -210,7 +222,15 @@ fn handle_conn(
                 ev.info.fully_idle,
                 ev.tail.as_ref().map_or(0, |t| t.len())
             );
+            // Completion lifecycle receipts need the Tauri handle for the sealed store; the listener owns it,
+            // the connection parser does not. Pass a callback rather than a runtime-generic AppHandle here.
+            if let Some(cb) = on_event.as_mut() {
+                cb(&ev);
+            }
             crate::agent_hooks::record_event_at(ev.agent, ev.kind, crate::agent_hooks::now_ms(), ev.tail, ev.info);
+            // Feed the Agent Island with the same authorised event. This is pure state (no window or runtime
+            // handle needed); the island page polls agent_island_snapshot / listens for agent_island:mode.
+            crate::agent_monitor::ingest(&req.query, &req.body);
         }
         respond(&mut stream, code, reply);
         return None;
@@ -264,7 +284,10 @@ pub fn spawn_listener<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
                 if !peer_local {
                     continue;
                 }
-                if let Some(transcript) = handle_conn(stream, &token, &agent_token) {
+                let mut lifecycle = |ev: &crate::agent_hooks::ParsedEvent| {
+                    crate::agent_lifecycle_runtime::record_hook(&app, ev);
+                };
+                if let Some(transcript) = handle_conn(stream, &token, &agent_token, Some(&mut lifecycle)) {
                     tracing::info!(
                         "webhook: trigger {:?}...",
                         transcript.chars().take(60).collect::<String>()
@@ -357,7 +380,7 @@ mod agent_event_http_tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_conn(stream, "trigger-token", "agent-token")
+            handle_conn(stream, "trigger-token", "agent-token", None)
         });
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(request.as_bytes()).unwrap();

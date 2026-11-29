@@ -74,6 +74,10 @@ pub struct MailItem {
     pub deadline: Option<String>,
     /// Inbox-triage category ("exam", "database", …) for mail the watcher filed.
     pub category: Option<String>,
+    /// The stored one-sentence explanation of the mail (what it is, what it asks, by when). Spoken instead of the subject.
+    pub explain: Option<String>,
+    /// Stable identity for "already told" ("mail:<gmail id>"). `None` = always new.
+    pub key: Option<String>,
 }
 
 /// What was open when the PC last went off and can be reopened ("shall I reopen it?").
@@ -339,7 +343,19 @@ fn is_short_ci(subject: &str) -> bool {
 
 pub fn mail_line(m: &MailItem) -> String {
     let who = clip(&m.sender, 40);
+    // CI failures keep their short live wording.
+    if who.trim().is_empty() && is_short_ci(&m.subject) {
+        return clip(&m.subject, 60);
+    }
+    // The stored explanation says what the mail is, what it asks and by when, in our own words.
+    if let Some(e) = m.explain.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        return e.trim_end_matches('.').to_string();
+    }
     let subj = clip(&m.subject, 60);
+    // The stored explanation says what the mail is, what it asks and by when, in our own words.
+    if let Some(e) = m.explain.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        return e.trim_end_matches('.').to_string();
+    }
     if who.trim().is_empty() {
         if is_short_ci(&m.subject) {
             return subj;
@@ -522,25 +538,32 @@ pub fn snapshot_at_boot(app_data_dir: &std::path::Path) {
 /// Important mail the inbox watcher filed in the last 3 days (Medium and up),
 /// most urgent first, at most 5.
 pub fn important_mail(dir: &std::path::Path, now_secs: i64) -> Vec<MailItem> {
-    let mut rows: Vec<StoredMail> = super::with_store(dir, |s| {
+    let mut rows: Vec<(String, StoredMail)> = super::with_store(dir, |s| {
         s.recent(Tier::Mail, 60)
             .into_iter()
-            .filter_map(|h| serde_json::from_str::<StoredMail>(&h.value).ok())
+            .filter_map(|h| serde_json::from_str::<StoredMail>(&h.value).ok().map(|m| (h.key, m)))
             .collect()
     })
     .unwrap_or_default();
-    rows.retain(|m| {
+    rows.retain(|(_, m)| {
         now_secs - m.ts_ms / 1000 <= 3 * 24 * 3600
             && mailtriage::urgency_rank(mailtriage::urgency_from(&m.urgency)) >= mailtriage::urgency_rank(crate::google::types::AlertUrgency::Medium)
     });
-    rows.sort_by(|a, b| {
+    rows.sort_by(|(_, a), (_, b)| {
         mailtriage::urgency_rank(mailtriage::urgency_from(&b.urgency))
             .cmp(&mailtriage::urgency_rank(mailtriage::urgency_from(&a.urgency)))
             .then(b.ts_ms.cmp(&a.ts_ms))
     });
     rows.into_iter()
         .take(5)
-        .map(|m| MailItem { sender: m.sender, subject: m.subject, deadline: None, category: Some(m.category) })
+        .map(|(key, m)| MailItem {
+            sender: m.sender,
+            subject: m.subject,
+            deadline: None,
+            category: Some(m.category),
+            explain: Some(m.explain).filter(|e| !e.trim().is_empty()),
+            key: Some(key),
+        })
         .collect()
 }
 
@@ -558,7 +581,7 @@ fn gather<R: tauri::Runtime>(
     let mut mail: Vec<MailItem> = crate::memory::load_mail_watches(dir)
         .into_iter()
         .filter(|w| w.status == crate::google::types::WatchStatus::Active)
-        .map(|w| MailItem { sender: w.sender, subject: w.subject, deadline: w.initial_deadline_raw, category: None })
+        .map(|w| MailItem { sender: w.sender, subject: w.subject, deadline: w.initial_deadline_raw, category: None, explain: None, key: None })
         .collect();
     mail.extend(important_mail(dir, now));
     let mail = scrub_mail(mail, &SelfNames::load(dir));
@@ -1021,7 +1044,7 @@ mod tests {
     #[test]
     fn open_items_are_counted_never_invented() {
         let mut i = input();
-        i.mail = vec![MailItem { sender: "Prof. Rao".into(), subject: "Assignment 3".into(), deadline: Some("Friday 5 PM".into()), category: None }];
+        i.mail = vec![MailItem { sender: "Prof. Rao".into(), subject: "Assignment 3".into(), deadline: Some("Friday 5 PM".into()), category: None, explain: None, key: None }];
         i.unfinished = vec!["send the report to Asha".into()];
         let b = build(&i).unwrap();
         assert_eq!(b.items, 2);
@@ -1036,7 +1059,7 @@ mod tests {
         let mut i = input();
         i.friend = true;
         i.hour = 2;
-        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None }];
+        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None, explain: None, key: None }];
         let b = build(&i).unwrap();
         assert!(b.spoken.starts_with("Welcome back, Lakshya."), "{}", b.spoken);
         i.name = None;
@@ -1069,6 +1092,8 @@ mod tests {
             subject: "Your project will be paused".into(),
             deadline: None,
             category: Some("database".into()),
+            explain: Some("Supabase may pause your project.".into()),
+            key: None,
         }];
         i.events = vec![
             AgendaItem { summary: "Dentist".into(), all_day: false, start_epoch: 0, end_epoch: 0, when_label: "3 PM".into() },
@@ -1076,7 +1101,8 @@ mod tests {
         ];
         let b = build(&i).unwrap();
         assert!(b.spoken.contains("You have 2 events today; the first is Dentist at 3 PM."), "{}", b.spoken);
-        assert!(b.spoken.contains("a database service warning from Supabase"), "{}", b.spoken);
+        assert!(b.spoken.contains("Supabase may pause your project"), "{}", b.spoken);
+        assert!(!b.spoken.contains("will be paused"), "an explanation, not the subject: {}", b.spoken);
         assert!(b.card_md.contains("### Today's calendar") && b.card_md.contains("Team sync"), "{}", b.card_md);
         // A calendar alone is enough to say something.
         let mut only = input();
@@ -1102,6 +1128,8 @@ mod tests {
                 snippet: String::new(),
                 labels: vec![],
                 date_ms: (now - age_h * 3600) * 1000,
+                rfc822_id: String::new(),
+                body: String::new(),
             };
             (Triage { category: cat, urgency: u, reason: "r".into() }, m)
         };
@@ -1156,7 +1184,7 @@ mod tests {
     #[test]
     fn the_briefing_drops_its_greeting_once_a_hello_was_spoken() {
         let mut i = input();
-        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None }];
+        i.mail = vec![MailItem { sender: "GitHub".into(), subject: "Run failed".into(), deadline: None, category: None, explain: None, key: None }];
         let b = build(&i).unwrap();
         let g = greeting(i.hour, i.name.as_deref(), i.friend);
         assert!(b.spoken.starts_with(&g));
@@ -1350,9 +1378,9 @@ mod session_greeting_tests {
     fn the_owners_own_name_is_never_spoken_and_ci_mail_uses_the_short_line() {
         let names = SelfNames::from_parts(&["Chitkul Lakshya".to_string()]);
         let items = vec![
-            MailItem { sender: "Chitkul Lakshya".into(), subject: "[Engine-NEXUS/WINDOWS] Run failed: pages build and deployment".into(), deadline: None, category: Some("github".into()) },
-            MailItem { sender: "Chitkul Lakshya".into(), subject: "Assignment 3".into(), deadline: Some("Friday".into()), category: None },
-            MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None },
+            MailItem { sender: "Chitkul Lakshya".into(), subject: "[Engine-NEXUS/WINDOWS] Run failed: pages build and deployment".into(), deadline: None, category: Some("github".into()), explain: None, key: None },
+            MailItem { sender: "Chitkul Lakshya".into(), subject: "Assignment 3".into(), deadline: Some("Friday".into()), category: None, explain: None, key: None },
+            MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None, explain: None, key: None },
         ];
         let lines: Vec<String> = scrub_mail(items, &names).iter().map(mail_line).collect();
         assert!(lines[0].starts_with("Build failed in "), "{lines:?}");
@@ -1361,13 +1389,13 @@ mod session_greeting_tests {
         assert!(lines.iter().all(|l| !l.contains("Chitkul") && !l.contains("Lakshya")), "{lines:?}");
         // A CI-looking subject from a non-GitHub sender is not shortened and keeps its sender and deadline.
         let spoof = scrub_mail(
-            vec![MailItem { sender: "Prof. Rao".into(), subject: "Run failed: CI - course/project".into(), deadline: Some("Friday".into()), category: None }],
+            vec![MailItem { sender: "Prof. Rao".into(), subject: "Run failed: CI - course/project".into(), deadline: Some("Friday".into()), category: None, explain: None, key: None }],
             &names,
         );
         assert_eq!((spoof[0].sender.as_str(), spoof[0].subject.as_str(), spoof[0].deadline.as_deref()), ("Prof. Rao", "Run failed: CI - course/project", Some("Friday")));
         // Nothing to hide: an empty name set keeps a plain sender.
         let kept = scrub_mail(
-            vec![MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None }],
+            vec![MailItem { sender: "Prof. Rao".into(), subject: "Exam".into(), deadline: None, category: None, explain: None, key: None }],
             &SelfNames::none(),
         );
         assert_eq!(kept[0].sender, "Prof. Rao");

@@ -442,7 +442,9 @@ fn collect_signals<R: Runtime>(app: &AppHandle<R>) -> Signals {
     Signals {
         user_speaking: crate::wakeword_oww::stt_user_speaking(),
         nexus_speaking: tts,
-        working: crate::ghost::drill_running() || crate::orchestrator::has_active_request(),
+        working: crate::ghost::drill_running()
+            || crate::orchestrator::has_active_request()
+            || crate::turn_pending::is_pending(),
         meeting,
         focus: crate::focus_mode::paused(),
         idle_ms: if last == 0 { u64::MAX / 4 } else { now_ms().saturating_sub(last) },
@@ -457,8 +459,30 @@ pub fn presence_from(idle_secs: Option<u64>, locked: bool) -> bool {
     !locked && idle_secs.map_or(true, |s| s < AWAY_AFTER_SECS)
 }
 
-fn someone_is_here() -> bool {
+pub fn someone_is_here() -> bool {
     presence_from(crate::memcore::resume::user_idle_secs(), !crate::early_hello::not_locked_now())
+}
+
+fn alert_links() -> &'static std::sync::Mutex<std::collections::VecDeque<(String, String)>> {
+    static LINKS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<(String, String)>>> = std::sync::OnceLock::new();
+    LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)))
+}
+
+/// Link an alert id to a notify ledger event id (bounded to 64 items, oldest dropped).
+pub fn link_alert(alert_id: &str, event_id: &str) {
+    let Ok(mut links) = alert_links().lock() else { return };
+    if let Some(pos) = links.iter().position(|(a, _)| a == alert_id) {
+        links.remove(pos);
+    }
+    while links.len() >= 64 {
+        links.pop_front();
+    }
+    links.push_back((alert_id.to_string(), event_id.to_string()));
+}
+
+pub fn linked_event(alert_id: &str) -> Option<String> {
+    let links = alert_links().lock().ok()?;
+    links.iter().find(|(a, _)| a == alert_id).map(|(_, e)| e.clone())
 }
 
 fn execute<R: Runtime>(app: &AppHandle<R>, actions: Vec<Action>) {

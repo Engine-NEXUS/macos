@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef, Component, type ErrorInfo } from "react";
 import { HandModeSection } from "./HandModeSection";
 import { AgentWatchSection } from "./AgentWatchSection";
+import { AgentIslandSection } from "./AgentIslandSection";
+import { ReminderSection } from "./ReminderSection";
 import { RoutingSection } from "./RoutingSection";
 import { invoke } from "@tauri-apps/api/core";
 import { useVoiceLockState, VoiceLockStatus, VerifiedSaveStatus } from "../settings/VoiceLockStatus";
@@ -22,6 +24,7 @@ import { DockIcon } from "../sidebar/kit/DockButtons";
 import { applyThemePreference, normalizePreference, resolveThemeMode, type ThemePreference } from "../sidebar/theme";
 import "./hub/hub.css";
 import { HubHome, type HubPage } from "./hub/HubHome";
+import { FeaturesPage } from "./hub/FeaturesPage";
 import { ApiKeysPage } from "./hub/ApiKeysPage";
 import { MemoryPage } from "./hub/MemoryPage";
 import { WAKE_SOUNDS, clampWakeVolume, normalizeWakeSound } from "./wakeSounds";
@@ -59,6 +62,8 @@ interface Settings {
   suppressTtsInMeetings: boolean;
   localSttOnly: boolean;
   sttDiagnostics?: boolean;
+  /** Second-pass Windows baseline: native field is being landed by the coder peer; UI default only. */
+  reminderCountdown?: boolean;
   serverUrl: string;
   userId: string;
   deviceId: string;
@@ -182,6 +187,7 @@ const DEFAULT_SETTINGS: Settings = {
   meetingModeAuto: true,
   suppressTtsInMeetings: true,
   localSttOnly: false,
+  reminderCountdown: true,
   serverUrl: "",
   userId: "",
   deviceId: "",
@@ -251,6 +257,7 @@ const DEFAULT_SETTINGS: Settings = {
 const PAGE_TITLES: Record<HubPage, string> = {
   home: "Command Hub",
   keys: "API Keys",
+  features: "Features",
   memory: "Memory",
   actions: "Actions & Permissions",
   "device-links": "Device Links",
@@ -467,6 +474,7 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
             <HubHome acc={acc} insights={insights} themeMode={themeMode} onTheme={handleTheme} onOpen={setPage} />
           )}
           {page === "keys" && <ApiKeysPage onChanged={() => setInsightsKey((k) => k + 1)} />}
+          {page === "features" && <FeaturesPage />}
           {page === "memory" && <MemoryPage onFlagChanged={(flag, on) => update(flag, on)} />}
           {page === "actions" && <ActionsPage />}
           {page === "device-links" && <DeviceLinksPage onOpenActivity={() => setPage("activity")} />}
@@ -477,7 +485,7 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
             <div className="hx-legacy">
               {page === "display" && <DisplayTab settings={settings} update={update} />}
               {page === "audio" && <AudioTab settings={settings} update={update} voiceLock={voiceLock} />}
-              {page === "advanced" && <><AgentWatchSection /><AdvancedSystemStatus /><AuthTab settings={settings} update={update} /></>}
+              {page === "advanced" && <><AgentIslandSection /><AgentWatchSection /><ReminderSection settings={settings} update={update} /><AdvancedSystemStatus /><AuthTab settings={settings} update={update} /></>}
             </div>
           )}
         </SubpageErrorBoundary>

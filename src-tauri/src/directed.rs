@@ -27,17 +27,24 @@ pub enum Origin {
     Direct = 0,
     /// Ghost hot-mic loop re-opened the mic by itself: speech may not be addressed to us.
     HotMic = 1,
+    /// Barge-in speech over TTS (bargeInNoWake onset).
+    Barge = 2,
 }
 
 impl Origin {
     pub fn parse(s: &str) -> Origin {
         match s.trim().to_ascii_lowercase().as_str() {
             "hot_mic" | "hotmic" | "hot-mic" => Origin::HotMic,
+            "barge" => Origin::Barge,
             _ => Origin::Direct,
         }
     }
-    fn from_u8(v: u8) -> Origin {
-        if v == 1 { Origin::HotMic } else { Origin::Direct }
+    pub(crate) fn from_u8(v: u8) -> Origin {
+        match v {
+            1 => Origin::HotMic,
+            2 => Origin::Barge,
+            _ => Origin::Direct,
+        }
     }
 }
 
@@ -54,6 +61,10 @@ pub fn set_capture_origin(o: Origin) {
 /// capture opened afterwards (the hot-mic loop re-opens immediately) cannot change the verdict.
 pub fn snapshot_turn_origin() {
     LAST_TURN_ORIGIN.store(CAPTURE_ORIGIN.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+pub fn current_capture_origin() -> Origin {
+    Origin::from_u8(CAPTURE_ORIGIN.load(Ordering::Relaxed))
 }
 
 pub fn last_turn_origin() -> Origin {
@@ -84,6 +95,11 @@ pub fn note_spoken(text: &str) {
     if engagement_secs() > 0 {
         engage_for(estimated_speech(t) + Duration::from_secs(engagement_secs()));
     }
+}
+
+/// The sentences NEXUS spoke recently, for the barge classifier's echo check.
+pub(crate) fn recent_spoken_snapshot() -> Vec<String> {
+    recent_spoken(Instant::now())
 }
 
 fn recent_spoken(now: Instant) -> Vec<String> {
@@ -213,7 +229,7 @@ const STOPWORDS: &[&str] = &[
 
 /// Fraction of the transcript's CONTENT words that appear in what we just said (needs >= 2 content
 /// words, otherwise 0 — one shared word is not an echo).
-fn echo_overlap(t: &[String], spoken: &[String]) -> f32 {
+pub(crate) fn echo_overlap(t: &[String], spoken: &[String]) -> f32 {
     let content: Vec<&String> = t.iter().filter(|w| !STOPWORDS.contains(&w.as_str())).collect();
     if content.len() < 2 {
         return 0.0;
@@ -411,7 +427,8 @@ pub fn directed_gate<R: tauri::Runtime>(transcript: String, app: tauri::AppHandl
     let verdict = evaluate(&Input {
         transcript: &transcript,
         origin: last_turn_origin(),
-        parses_as_command: crate::intent_parser::parse_deterministic(&transcript).is_some(),
+        parses_as_command: crate::intent_parser::parse_deterministic(&transcript).is_some()
+            || crate::turn_continue::detect(&transcript) != crate::turn_continue::Continuation::None,
         spoken: &spoken,
         dictation_active: crate::orchestrator::is_dictation_active(),
         engaged: is_engaged(Instant::now()),
@@ -687,7 +704,7 @@ mod tests {
         evaluate(&Input {
             transcript: t,
             origin: Origin::HotMic,
-            parses_as_command: parses,
+            parses_as_command: parses || crate::turn_continue::detect(t) != crate::turn_continue::Continuation::None,
             spoken: &s,
             dictation_active: false,
             engaged,
@@ -798,7 +815,8 @@ mod tests {
         let mut noise_ignored = 0usize;
 
         for row in &rows {
-            let parses = crate::intent_parser::parse_deterministic(row.transcript).is_some();
+            let parses = crate::intent_parser::parse_deterministic(row.transcript).is_some()
+                || crate::turn_continue::detect(row.transcript) != crate::turn_continue::Continuation::None;
             let verdict = evaluate(&Input {
                 transcript: row.transcript,
                 origin: Origin::HotMic,
