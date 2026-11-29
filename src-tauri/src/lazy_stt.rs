@@ -47,6 +47,8 @@ pub(crate) fn stt_script_path() -> Option<std::path::PathBuf> {
         up(2).map(|p| p.join("server").join("stt_server.py")),
         // Production: <app_dir>/resources/server/stt_server.py
         Some(exe_dir.join("resources").join("server").join("stt_server.py")),
+        // macOS app bundle: NEXUS.app/Contents/MacOS/nexus -> NEXUS.app/Contents/Resources/resources/server/stt_server.py
+        up(1).map(|p| p.join("Resources").join("resources").join("server").join("stt_server.py")),
     ]
     .into_iter()
     .flatten()

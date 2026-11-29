@@ -506,6 +506,41 @@ mod oww_voice_profile_commands {
         pub bluetooth_warning: bool,
     }
 
+    /// IPC: whether offline speech is ready. macOS: NEXUS's own speech environment finished installing. Elsewhere the
+    /// installer provides it, so this reports true.
+    #[tauri::command]
+    pub fn local_speech_status() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac_interpreters::speech_env_ready()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+
+    /// IPC: install offline speech (macOS): a private Python environment with the bundled requirements, then start
+    /// the speech server so the next command is understood. Minutes on a first run.
+    #[tauri::command]
+    pub async fn install_local_speech<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let res = app.path().resource_dir().map_err(|e| e.to_string())?;
+            let req = res.join("resources").join("server").join("requirements-installer.txt");
+            tauri::async_runtime::spawn_blocking(move || crate::mac_interpreters::install_speech_env(&req))
+                .await
+                .map_err(|e| format!("Install task failed: {e}"))??;
+            tauri::async_runtime::spawn_blocking(crate::lazy_stt::ensure_stt_running);
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = app;
+            Err("Offline speech is installed by the NEXUS installer on this system.".to_string())
+        }
+    }
+
     /// IPC: Check active default mic route and warn (without blocking) on Bluetooth HFP/SCO.
     #[tauri::command]
     pub fn check_enrollment_mic_route() -> EnrollmentMicRoute {
@@ -1216,8 +1251,17 @@ pub(crate) struct SidebarPrepared<R: Runtime> {
 /// The whole monitor (position included). Sidebar panels are sized from it, exactly as before the multi-monitor
 /// fix: top margin 20, bottom margin 20, full height. Only the ORIGIN is new (monitors left of or above the primary).
 fn work_rect(monitor: &tauri::window::Monitor) -> crate::work_area::PRect {
-    let (p, s) = (monitor.position(), monitor.size());
-    crate::work_area::PRect { x: p.x, y: p.y, w: s.width as i32, h: s.height as i32 }
+    // macOS: the menu bar and the Dock are the system's; a full-height panel ran behind the Dock.
+    #[cfg(target_os = "macos")]
+    {
+        let wa = monitor.work_area();
+        crate::work_area::PRect { x: wa.position.x, y: wa.position.y, w: wa.size.width as i32, h: wa.size.height as i32 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (p, s) = (monitor.position(), monitor.size());
+        crate::work_area::PRect { x: p.x, y: p.y, w: s.width as i32, h: s.height as i32 }
+    }
 }
 
 pub(crate) async fn prepare_sidebar<R: Runtime>(

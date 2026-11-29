@@ -1612,6 +1612,8 @@ pub fn run() {
             live::live_ghost_calibrate,
             // Phase D: OWW voice profile commands (speaker verification)
             commands::get_voice_profile_status,
+            commands::local_speech_status,
+            commands::install_local_speech,
             commands::check_enrollment_mic_route,
             commands::validate_enrollment_clip,
             commands::record_enrollment_clip_native,

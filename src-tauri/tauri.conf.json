@@ -74,7 +74,7 @@
       }
     },
     "macOS": {
-      "signingIdentity": "Developer ID Application: YOUR_TEAM",
+      "signingIdentity": "-",
       "providerShortName": "NEXUS",
       "entitlements": "entitlements.plist",
       "infoPlist": "Info.plist"

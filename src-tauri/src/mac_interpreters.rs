@@ -41,6 +41,16 @@ pub(crate) fn well_known_candidates(home: Option<&str>) -> Vec<PathBuf> {
     v
 }
 
+/// NEXUS's own speech environment under Application Support (created by `install_speech_env`). A Mac app opened from
+/// Finder has no project `.venv` and a system Python without the speech packages, so this is what an end user runs.
+pub(crate) fn app_env_python(home: Option<&str>) -> Option<PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .map(|h| Path::new(h).join("Library/Application Support/com.nexus.assistant/python-env/bin/python3"))
+}
+
+/// Written after the packages installed cleanly, so a half-finished install never counts as ready.
+pub(crate) const APP_ENV_MARKER: &str = "nexus-speech-ready";
+
 /// The project venv, looked for in the folders above the executable (`src-tauri/target/debug/nexus` sits four levels
 /// under the repo root). `nexus setup` installs the speech-server packages there, because Homebrew and uv Pythons refuse
 /// a global `pip install` (PEP 668) and the first Python on `PATH` usually has none of them.
@@ -73,7 +83,9 @@ fn command_line_tools_installed() -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn find_python() -> Option<String> {
     let path_var = std::env::var("PATH").unwrap_or_default();
-    let mut tried: Vec<PathBuf> = std::env::current_exe().map(|e| venv_candidates(&e)).unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+    let mut tried: Vec<PathBuf> = app_env_python(home.as_deref()).into_iter().collect();
+    tried.extend(std::env::current_exe().map(|e| venv_candidates(&e)).unwrap_or_default());
     for name in ["python3", "python"] {
         if let Some(p) = path_lookup(name, &path_var) {
             tried.push(p);
@@ -92,9 +104,57 @@ pub(crate) fn find_python() -> Option<String> {
     None
 }
 
+/// True when NEXUS's own speech environment finished installing.
+#[cfg(target_os = "macos")]
+pub(crate) fn speech_env_ready() -> bool {
+    app_env_python(std::env::var("HOME").ok().as_deref())
+        .and_then(|py| py.parent()?.parent().map(|env| env.join(APP_ENV_MARKER)))
+        .is_some_and(|marker| marker.is_file())
+}
+
+/// Create NEXUS's speech environment (once) and install the bundled requirements into it. Blocking: minutes on a
+/// first run (a few hundred MB). Errors are short sentences meant for the person, with the tail of pip's output.
+#[cfg(target_os = "macos")]
+pub(crate) fn install_speech_env(requirements: &Path) -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|_| "Your home folder is not set.".to_string())?;
+    let env_py = app_env_python(Some(&home)).ok_or_else(|| "Your home folder is not set.".to_string())?;
+    let env_dir = env_py.parent().and_then(Path::parent).ok_or_else(|| "Bad environment path.".to_string())?.to_path_buf();
+    let run = |cmd: &mut std::process::Command, what: &str| -> Result<(), String> {
+        let out = cmd.stdin(std::process::Stdio::null()).output().map_err(|e| format!("Could not start {what}: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(3).collect();
+        Err(format!("{what} failed: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" ")))
+    };
+    if !env_py.is_file() {
+        let base = find_python()
+            .ok_or_else(|| "I need Python 3 to set up offline speech. Install it from python.org, then try again.".to_string())?;
+        run(std::process::Command::new(&base).args(["-m", "venv"]).arg(&env_dir), "Creating the speech environment")?;
+    }
+    run(
+        std::process::Command::new(&env_py)
+            .args(["-m", "pip", "install", "--disable-pip-version-check", "-q", "-r"])
+            .arg(requirements),
+        "Installing the speech engine",
+    )?;
+    std::fs::write(env_dir.join(APP_ENV_MARKER), b"ok").map_err(|e| format!("Could not record the install: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_env_python_lives_in_application_support() {
+        assert_eq!(
+            app_env_python(Some("/Users/a")),
+            Some(PathBuf::from("/Users/a/Library/Application Support/com.nexus.assistant/python-env/bin/python3"))
+        );
+        assert_eq!(app_env_python(Some("")), None);
+        assert_eq!(app_env_python(None), None);
+    }
 
     fn scratch_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nexus-mac-interp-{tag}-{}", std::process::id()));

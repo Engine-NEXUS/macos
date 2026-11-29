@@ -323,6 +323,27 @@ export function SetupApp({ devStart }: { devStart?: SetupDevStart } = {}) {
   // ── Voice training ──
   const enrollment = useVoiceEnrollment();
 
+  // ── Offline speech (macOS): a Mac app has no speech engine until NEXUS installs its own Python environment ──
+  const [speechReady, setSpeechReady] = useState<boolean | null>(null);
+  const [speechInstall, setSpeechInstall] = useState<"idle" | "installing" | "failed">("idle");
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!IS_MAC) return;
+    invoke<boolean>("local_speech_status").then(setSpeechReady).catch(() => setSpeechReady(false));
+  }, []);
+  const installSpeech = async () => {
+    setSpeechInstall("installing");
+    setSpeechError(null);
+    try {
+      await invoke("install_local_speech");
+      setSpeechReady(true);
+      setSpeechInstall("idle");
+    } catch (e) {
+      setSpeechInstall("failed");
+      setSpeechError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   // ── Navigation ──
   const setupIndex = SETUP_STEPS.indexOf(setupStep);
   const tourIndex = TOUR_STEPS.indexOf(tourStep);
@@ -549,12 +570,29 @@ export function SetupApp({ devStart }: { devStart?: SetupDevStart } = {}) {
                 <div className="ob-scroll">
                   <KeyField
                     label="Groq" placeholder="gsk_…" value={groqKey} onChange={setGroqKey} href="https://console.groq.com/keys"
-                    note="Faster answers and speech recognition. Your spoken commands are then sent to Groq."
+                    note={IS_MAC
+                      ? "Understands speech in the cloud. Without it, install offline speech below. Your spoken commands are then sent to Groq."
+                      : "Faster answers and speech recognition. Your spoken commands are then sent to Groq."}
                   />
                   <KeyField
                     label="Gemini" placeholder="AIza…" value={geminiKey} onChange={setGeminiKey} href="https://aistudio.google.com/apikey"
                     note="Lets me see your screen, about 500 looks a day. Screenshots are sent to Google when you ask."
                   />
+                  {IS_MAC && speechReady === false && (
+                    <div className="ob-field">
+                      <span className="ob-field-label">Offline speech</span>
+                      <span className="ob-field-note">Understands speech on this Mac without any key, and your voice stays on this computer. A one-time download of a few hundred MB.</span>
+                      <div className="ob-row">
+                        <button type="button" className="ob-btn" disabled={speechInstall === "installing"} onClick={() => void installSpeech()}>
+                          {speechInstall === "installing" ? "Installing…" : speechInstall === "failed" ? "Try again" : "Install offline speech"}
+                        </button>
+                        {speechInstall === "installing" && <span className="ob-spinner" aria-label="Installing" />}
+                      </div>
+                      {speechInstall === "installing" && <span className="ob-field-note">This takes a few minutes. You may continue; I will finish in the background.</span>}
+                      {speechError && <p className="ob-note ob-note--warn">{speechError}</p>}
+                    </div>
+                  )}
+                  {IS_MAC && speechReady && <p className="ob-note">Offline speech is installed on this Mac.</p>}
                 </div>
               </>
             )}
