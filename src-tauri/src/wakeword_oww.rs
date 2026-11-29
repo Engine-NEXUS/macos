@@ -5040,7 +5040,7 @@ pub fn run<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 /// audio all fire anyway — only a confident non-match suppresses the wake.
 /// Signalling is a self-send on WAKE_TX of a `verified` candidate so the single
 /// existing fire path (the wake loop body) stays the only place that fires.
-#[cfg(not(feature = "mock-wake"))]
+// Not cfg-gated: the mock-wake stub of enrollment_embeddings_with_model returns it too.
 pub(crate) struct EnrollmentExtraction {
     pub embeddings: Vec<Vec<f32>>,
     pub model_id: String,
@@ -5159,6 +5159,14 @@ pub(crate) fn speaker_embeddings_each(_resource_dir: &std::path::Path, _clips: &
 
 #[cfg(feature = "mock-wake")]
 pub(crate) fn enrollment_embeddings(_resource_dir: &std::path::Path, _clips: &[Vec<f32>]) -> anyhow::Result<Vec<Vec<f32>>> {
+    anyhow::bail!("Voice enrollment is unavailable in a mock-wake build")
+}
+
+#[cfg(feature = "mock-wake")]
+pub(crate) fn enrollment_embeddings_with_model(
+    _resource_dir: &std::path::Path,
+    _clips: &[Vec<f32>],
+) -> anyhow::Result<EnrollmentExtraction> {
     anyhow::bail!("Voice enrollment is unavailable in a mock-wake build")
 }
 
