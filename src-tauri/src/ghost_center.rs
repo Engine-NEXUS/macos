@@ -1430,6 +1430,8 @@ mod tests {
         assert!(press_delivery(-25200, "Add").unwrap_err().contains("-25200"));
     }
 
+    // macOS only: the desktop-control harness stubs is_protected_window to refuse everything.
+    #[cfg(target_os = "macos")]
     #[test]
     fn mac_protected_apps_titles_and_system_prompts_are_refused() {
         assert_eq!(refusal("com.1password.1password", ""), Some("That window is protected."));
