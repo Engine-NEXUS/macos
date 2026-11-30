@@ -228,6 +228,8 @@ function escapeRegex(str) {
   return str.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
 }
 
+const MAC_MATERIAL_SCOPE = /\[data-platform=["']?mac["']?\]/;
+
 /** Check CSS content for a set of registered surface selectors */
 export function checkCssContent(filePath, cssContent, registeredSelectors, tokens = collectTokens([cssContent])) {
   const violations = [];
@@ -244,6 +246,9 @@ export function checkCssContent(filePath, cssContent, registeredSelectors, token
         foundSelectors.add(target);
         // Only rules whose SUBJECT is the surface paint it; `.surface .child {}` paints a child.
         if (!targetPattern.test(subjectCompound(sel))) continue;
+        // macOS puts these panels on the native NSVisualEffectView material (dyn_windows::apply_sidebar_vibrancy), so a
+        // translucent background there is blurred glass, not a see-through window. DESIGN.md: "Mac Material Exception".
+        if (MAC_MATERIAL_SCOPE.test(sel)) continue;
         // A hidden state (display: none) paints nothing.
         if (/display\s*:\s*none/i.test(rule.body)) continue;
 
@@ -399,6 +404,16 @@ export function runSelfTest() {
   const rgbaViolations = checkCssContent("test-rgba.css", failingCssRgba, [".sidebar-card"]);
   if (!rgbaViolations.some((v) => v.includes("translucent"))) {
     console.error("FAIL: Failing rgba fixture did not detect translucent violation:", rgbaViolations);
+    return false;
+  }
+
+  const macGlass = ':root[data-platform="mac"] .sidebar-card { background: color-mix(in srgb, #000 40%, transparent); }';
+  if (checkCssContent("test-mac.css", macGlass, [".sidebar-card"]).length !== 0) {
+    console.error("FAIL: a rule scoped to the macOS material must be exempt");
+    return false;
+  }
+  if (checkCssContent("test-mac2.css", macGlass.replace('[data-platform="mac"] ', ""), [".sidebar-card"]).length === 0) {
+    console.error("FAIL: the same rule without the macOS scope must still fail");
     return false;
   }
 
