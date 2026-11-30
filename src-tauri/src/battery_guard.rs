@@ -1207,15 +1207,22 @@ mod integration_tests {
     #[test]
     fn the_hook_script_prints_the_answer_for_a_tool_call_and_nothing_else_changes() {
         let text = crate::agent_hooks::script_text("tok", 39220);
-        // a tool call: the reply of NEXUS is printed (the stop order reaches the agent through it)
-        let pre = text.split(":pre").nth(1).expect("a :pre branch").split(":aider").next().unwrap();
-        assert!(pre.contains("curl") && pre.contains("event=%EV%") && !pre.contains(">nul"), "{pre}");
-        // ... and a tool-call event is ROUTED there (a branch nobody jumps to would silently drop the stop order)
+        // a tool call: the reply of NEXUS is printed (the stop order reaches the agent through it), a tool-call event is
+        // ROUTED there (a branch nobody jumps to would silently drop the stop order), and every other event still ends in a
+        // neutral {} that cannot block an agent. Windows writes a batch file, macOS and Linux a shell script.
         #[cfg(windows)]
-        assert!(text.contains("if /i \"%EV%\"==\"pretool\" goto pre"), "{text}");
+        {
+            let pre = text.split(":pre").nth(1).expect("a :pre branch").split(":aider").next().unwrap();
+            assert!(pre.contains("curl") && pre.contains("event=%EV%") && !pre.contains(">nul"), "{pre}");
+            assert!(text.contains("if /i \"%EV%\"==\"pretool\" goto pre"), "{text}");
+            assert!(text.contains("echo {}"));
+        }
         #[cfg(not(windows))]
-        assert!(text.contains("[ \"$EV\" = \"pretool\" ]"), "{text}");
-        // every other event still ends in a neutral {} that cannot block an agent
-        assert!(text.contains("echo {}"));
+        {
+            let pre = text.split("[ \"$EV\" = \"pretool\" ]; then").nth(1).expect("a pretool branch").split("\nfi\n").next().unwrap();
+            assert!(pre.contains("curl") && pre.contains("\"$URL\"") && !pre.contains("/dev/null"), "{pre}");
+            assert!(text.contains("event=$EV"), "{text}");
+            assert!(text.contains("echo '{}'"));
+        }
     }
 }
