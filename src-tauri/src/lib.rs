@@ -439,13 +439,59 @@ fn redirect_std_to(file: &std::fs::File) {
     }
 }
 
-/// Logs go to the console/redirect when there is one (`nexus start`, development) and to
-/// `%APPDATA%/com.nexus.assistant/logs/nexus.log` otherwise, so a logon start with no console can still be diagnosed.
+#[cfg(target_os = "windows")]
+fn log_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(crate::app_dirs::APP_ID).join("logs"))
+}
+
+#[cfg(target_os = "macos")]
+fn log_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library").join("Logs").join("NEXUS"))
+}
+
+/// macOS: an app started from Finder, the Dock or at login has its standard output on /dev/null.
+#[cfg(target_os = "macos")]
+fn no_stdout() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match (std::fs::metadata("/dev/fd/1"), std::fs::metadata("/dev/null")) {
+        (Ok(out), Ok(null)) => out.file_type().is_char_device() && out.rdev() == null.rdev(),
+        (Err(_), _) => true,
+        _ => false,
+    }
+}
+
+/// Point standard output and error at the log file (macOS, no console), so `println!` lines land there too.
+#[cfg(target_os = "macos")]
+fn redirect_std_to(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn dup2(src: i32, dst: i32) -> i32;
+    }
+    // SAFETY: dup2 only duplicates an open descriptor onto 1 and 2; the copies stay valid after `file` is dropped.
+    unsafe {
+        dup2(file.as_raw_fd(), 1);
+        dup2(file.as_raw_fd(), 2);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_log_tests {
+    #[test]
+    fn the_log_file_lives_in_library_logs_and_a_test_run_has_a_console() {
+        let dir = super::log_dir().expect("HOME is set");
+        assert!(dir.ends_with("Library/Logs/NEXUS"), "{}", dir.display());
+        assert!(!super::no_stdout(), "cargo test captures stdout through a pipe, not /dev/null");
+    }
+}
+
+/// Logs go to the console/redirect when there is one (`nexus start`, development) and to a file otherwise, so a logon
+/// start with no console can still be diagnosed: `%APPDATA%/com.nexus.assistant/logs/nexus.log` on Windows,
+/// `~/Library/Logs/NEXUS/nexus.log` on macOS (where Console.app lists it).
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,nexus=debug"));
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if no_stdout() {
-        if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(crate::app_dirs::APP_ID).join("logs")) {
+        if let Some(dir) = log_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join("nexus.log");
             if std::fs::metadata(&file).map(|m| m.len() > 5_000_000).unwrap_or(false) {
