@@ -5,65 +5,65 @@ One card per in-scope feature, in queue order (lowest raw score first). Generate
 | # | Feature | Area | Raw | Gaps |
 |---:|---|---|---:|---|
 | 1 | [Speaker verification / owner check](01-speaker-verification-owner-check.md) | Voice front end | 41.0% | B T L S I |
-| 2 | [Installer / release pipeline](02-installer-release-pipeline.md) | Platform and quality | 47.0% | B T L S I |
-| 3 | [Focus Mode (Hand Mode load control)](03-focus-mode-hand-mode-load-control.md) | Desktop control | 48.0% | L I |
-| 4 | [Reverse engineer website/app](04-reverse-engineer-website-app.md) | Desktop control | 48.0% | B T L I |
-| 5 | [GitHub by voice without owner (repo, PR list, PR number search)](05-github-by-voice-without-owner-repo-pr-list-pr-number-search.md) | Integrations | 50.5% | L I |
-| 6 | [Notification brain: state machine and GitHub Actions / deploy watchers](06-notification-brain-state-machine-and-github-actions-deploy-w.md) | Memory and proactive | 50.5% | L I |
-| 7 | [Window theming (solid panels)](07-window-theming-solid-panels.md) | Platform and quality | 51.5% | L S |
-| 8 | [WhatsApp priority people (read-only)](08-whatsapp-priority-people-read-only.md) | Memory and proactive | 52.5% | B T L I |
-| 9 | [Vision-grounded click](09-vision-grounded-click.md) | Desktop control | 54.2% | B T L S I |
-| 10 | [Agent watch sidecar (spawn + watch CLIs)](10-agent-watch-sidecar-spawn-watch-clis.md) | Agent control | 55.0% | B T L S |
-| 11 | [Leave-by reminders](11-leave-by-reminders.md) | Memory and proactive | 56.0% | L I |
-| 12 | [Proactive-speech policy](12-proactive-speech-policy.md) | Memory and proactive | 56.0% | L I |
-| 13 | [Boot hello / shutdown flow / resume hello](13-boot-hello-shutdown-flow-resume-hello.md) | Voice front end | 57.0% | T L S |
-| 14 | [Wake-up sound](14-wake-up-sound.md) | Voice front end | 57.0% | T L |
-| 15 | [Profile, corrections, routines, review, curator](15-profile-corrections-routines-review-curator.md) | Memory and proactive | 58.8% | L |
-| 16 | [Track all agents (announce each, summary)](16-track-all-agents-announce-each-summary.md) | Agent control | 58.8% | L |
-| 17 | [Important-mail watcher + triage](17-important-mail-watcher-triage.md) | Memory and proactive | 59.5% | L |
-| 18 | [NLU fallback (BERT-Mini ONNX)](18-nlu-fallback-bert-mini-onnx.md) | Understanding | 59.8% | T L S |
-| 19 | [Endpointing / VAD / turn detection](19-endpointing-vad-turn-detection.md) | Voice front end | 60.0% | T L S I |
-| 20 | [Device Links (phone / laptop pairing)](20-device-links-phone-laptop-pairing.md) | Integrations | 61.3% | B L |
-| 21 | [Boot briefing + resume points](21-boot-briefing-resume-points.md) | Memory and proactive | 63.1% | L |
-| 22 | [Session snapshot / restore](22-session-snapshot-restore.md) | Memory and proactive | 63.5% | L |
-| 23 | [Screen analysis / narrated tour](23-screen-analysis-narrated-tour.md) | Desktop control | 64.2% | L S I |
-| 24 | [Overnight record + morning briefing](24-overnight-record-morning-briefing.md) | Agent control | 64.8% | L |
-| 25 | [Live mode: WhatsApp / browser flows](25-live-mode-whatsapp-browser-flows.md) | Desktop control | 65.3% | L I |
-| 26 | [Timetable from an image + reminders](26-timetable-from-an-image-reminders.md) | Memory and proactive | 65.5% | T L |
-| 27 | [Calendar read / add](27-calendar-read-add.md) | Memory and proactive | 66.3% | L |
-| 28 | [TTS offline (Kokoro-82M)](28-tts-offline-kokoro-82m.md) | Voice front end | 66.5% | L I |
-| 29 | [Music control (Spotify / Apple Music)](29-music-control-spotify-apple-music.md) | Desktop control | 67.0% | L |
-| 30 | [Directed-speech gate (TV / side-talk filter)](30-directed-speech-gate-tv-side-talk-filter.md) | Voice front end | 67.0% | L I |
-| 31 | [Main centre / 17 sub-centres validation](31-main-centre-17-sub-centres-validation.md) | Understanding | 67.5% | T L |
-| 32 | [Compound commands ("X then Y")](32-compound-commands-x-then-y.md) | Understanding | 68.0% | L I |
-| 33 | [Activity Manager (app-only history)](33-activity-manager-app-only-history.md) | Integrations | 68.0% | L I |
-| 34 | [CI gates: dead code, IPC, turn-end, hygiene](34-ci-gates-dead-code-ipc-turn-end-hygiene.md) | Platform and quality | 69.0% | L |
-| 35 | [Hand mode (camera pointer)](35-hand-mode-camera-pointer.md) | Desktop control | 69.0% | L I |
-| 36 | [MCP connect system (Swiggy, Amazon, WhatsApp)](36-mcp-connect-system-swiggy-amazon-whatsapp.md) | Integrations | 70.3% | L |
-| 37 | [Google accounts + OAuth](37-google-accounts-oauth.md) | Integrations | 71.0% | L |
-| 38 | [Captions (word-by-word, black capsule)](38-captions-word-by-word-black-capsule.md) | Voice front end | 71.5% | L S |
-| 39 | [Dictation (type what I say)](39-dictation-type-what-i-say.md) | Desktop control | 71.5% | L |
-| 40 | [Wake word "NEXUS" (openWakeWord, own model)](40-wake-word-nexus-openwakeword-own-model.md) | Voice front end | 71.8% | L S I |
-| 41 | [Orb UI and turn lifecycle](41-orb-ui-and-turn-lifecycle.md) | Voice front end | 71.9% | L S |
-| 42 | [Ghost mode (voice drives the PC)](42-ghost-mode-voice-drives-the-pc.md) | Desktop control | 72.0% | T L I |
-| 43 | [Mishearing normaliser + learned corrections](43-mishearing-normaliser-learned-corrections.md) | Understanding | 72.0% | L S |
+| 2 | [Focus Mode (Hand Mode load control)](02-focus-mode-hand-mode-load-control.md) | Desktop control | 50.0% | L I |
+| 3 | [GitHub by voice without owner (repo, PR list, PR number search)](03-github-by-voice-without-owner-repo-pr-list-pr-number-search.md) | Integrations | 51.1% | L I |
+| 4 | [Notification brain: state machine and GitHub Actions / deploy watchers](04-notification-brain-state-machine-and-github-actions-deploy-w.md) | Memory and proactive | 53.3% | L I |
+| 5 | [WhatsApp priority people (read-only)](05-whatsapp-priority-people-read-only.md) | Memory and proactive | 53.5% | B L I |
+| 6 | [Agent watch sidecar (spawn + watch CLIs)](06-agent-watch-sidecar-spawn-watch-clis.md) | Agent control | 55.0% | B T L S |
+| 7 | [Window theming (solid panels)](07-window-theming-solid-panels.md) | Platform and quality | 55.7% | L S |
+| 8 | [Leave-by reminders](08-leave-by-reminders.md) | Memory and proactive | 56.0% | L I |
+| 9 | [Boot hello / shutdown flow / resume hello](09-boot-hello-shutdown-flow-resume-hello.md) | Voice front end | 57.0% | T L S |
+| 10 | [Wake-up sound](10-wake-up-sound.md) | Voice front end | 57.0% | T L |
+| 11 | [Vision-grounded click](11-vision-grounded-click.md) | Desktop control | 58.3% | B L I |
+| 12 | [Profile, corrections, routines, review, curator](12-profile-corrections-routines-review-curator.md) | Memory and proactive | 58.8% | L |
+| 13 | [Track all agents (announce each, summary)](13-track-all-agents-announce-each-summary.md) | Agent control | 58.8% | L |
+| 14 | [Important-mail watcher + triage](14-important-mail-watcher-triage.md) | Memory and proactive | 59.5% | L |
+| 15 | [Proactive-speech policy](15-proactive-speech-policy.md) | Memory and proactive | 59.6% | L I |
+| 16 | [NLU fallback (BERT-Mini ONNX)](16-nlu-fallback-bert-mini-onnx.md) | Understanding | 59.8% | T L S |
+| 17 | [Endpointing / VAD / turn detection](17-endpointing-vad-turn-detection.md) | Voice front end | 60.0% | T L S I |
+| 18 | [Device Links (phone / laptop pairing)](18-device-links-phone-laptop-pairing.md) | Integrations | 61.3% | B L |
+| 19 | [Installer / release pipeline](19-installer-release-pipeline.md) | Platform and quality | 61.8% | B T L S I |
+| 20 | [Boot briefing + resume points](20-boot-briefing-resume-points.md) | Memory and proactive | 63.1% | L |
+| 21 | [Session snapshot / restore](21-session-snapshot-restore.md) | Memory and proactive | 63.5% | L |
+| 22 | [Overnight record + morning briefing](22-overnight-record-morning-briefing.md) | Agent control | 64.8% | L |
+| 23 | [Live mode: WhatsApp / browser flows](23-live-mode-whatsapp-browser-flows.md) | Desktop control | 65.3% | L I |
+| 24 | [Timetable from an image + reminders](24-timetable-from-an-image-reminders.md) | Memory and proactive | 65.5% | T L |
+| 25 | [Calendar read / add](25-calendar-read-add.md) | Memory and proactive | 66.3% | L |
+| 26 | [TTS offline (Kokoro-82M)](26-tts-offline-kokoro-82m.md) | Voice front end | 66.5% | L I |
+| 27 | [Screen analysis / narrated tour](27-screen-analysis-narrated-tour.md) | Desktop control | 66.7% | L I |
+| 28 | [Music control (Spotify / Apple Music)](28-music-control-spotify-apple-music.md) | Desktop control | 67.0% | L |
+| 29 | [Directed-speech gate (TV / side-talk filter)](29-directed-speech-gate-tv-side-talk-filter.md) | Voice front end | 67.0% | L I |
+| 30 | [Compound commands ("X then Y")](30-compound-commands-x-then-y.md) | Understanding | 68.0% | L I |
+| 31 | [Activity Manager (app-only history)](31-activity-manager-app-only-history.md) | Integrations | 68.0% | L I |
+| 32 | [CI gates: dead code, IPC, turn-end, hygiene](32-ci-gates-dead-code-ipc-turn-end-hygiene.md) | Platform and quality | 69.0% | L |
+| 33 | [Hand mode (camera pointer)](33-hand-mode-camera-pointer.md) | Desktop control | 69.0% | L I |
+| 34 | [Reverse engineer website/app](34-reverse-engineer-website-app.md) | Desktop control | 69.3% | L I |
+| 35 | [MCP connect system (Swiggy, Amazon, WhatsApp)](35-mcp-connect-system-swiggy-amazon-whatsapp.md) | Integrations | 70.3% | L |
+| 36 | [Google accounts + OAuth](36-google-accounts-oauth.md) | Integrations | 71.0% | L |
+| 37 | [Captions (word-by-word, black capsule)](37-captions-word-by-word-black-capsule.md) | Voice front end | 71.5% | L S |
+| 38 | [Dictation (type what I say)](38-dictation-type-what-i-say.md) | Desktop control | 71.5% | L |
+| 39 | [Wake word "NEXUS" (openWakeWord, own model)](39-wake-word-nexus-openwakeword-own-model.md) | Voice front end | 71.8% | L S I |
+| 40 | [Orb UI and turn lifecycle](40-orb-ui-and-turn-lifecycle.md) | Voice front end | 71.9% | L S |
+| 41 | [Ghost mode (voice drives the PC)](41-ghost-mode-voice-drives-the-pc.md) | Desktop control | 72.0% | T L I |
+| 42 | [Mishearing normaliser + learned corrections](42-mishearing-normaliser-learned-corrections.md) | Understanding | 72.0% | L S |
+| 43 | [Live captions while you speak (local / Groq / Deepgram)](43-live-captions-while-you-speak-local-groq-deepgram.md) | Voice front end | 72.4% | L |
 | 44 | [Local STT fallback (Moonshine)](44-local-stt-fallback-moonshine.md) | Voice front end | 72.5% | L S |
-| 45 | [Maps / Places / Directions](45-maps-places-directions.md) | Integrations | 72.7% | L |
-| 46 | [Shortcut map + action router](46-shortcut-map-action-router.md) | Desktop control | 73.3% | L |
-| 47 | [Voice personas + offline twin swap](47-voice-personas-offline-twin-swap.md) | Voice front end | 73.8% | L |
-| 48 | [Agent hooks (Claude, Codex, Antigravity, Cursor, Gemini, OpenCode, Aider, Devin, Windsurf, Kilo, Copilot)](48-agent-hooks-claude-codex-antigravity-cursor-gemini-opencode-.md) | Agent control | 74.0% | L |
-| 49 | [TTS volume lease / restore](49-tts-volume-lease-restore.md) | Platform and quality | 74.5% | L |
-| 50 | [Ask-first shutdown / sleep / restart](50-ask-first-shutdown-sleep-restart.md) | Agent control | 74.8% | L |
-| 51 | [Gated commit + draft PR](51-gated-commit-draft-pr.md) | Agent control | 75.0% | L |
-| 52 | [Resource footprint (RAM / CPU / battery)](52-resource-footprint-ram-cpu-battery.md) | Platform and quality | 75.3% | T S |
-| 53 | [Window tiling + display off](53-window-tiling-display-off.md) | Desktop control | 75.7% | L |
-| 54 | [9Router (Cerebras > Groq > Gemini > Worker)](54-9router-cerebras-groq-gemini-worker.md) | Understanding | 76.0% | T S |
-| 55 | [Command Hub / settings UI](55-command-hub-settings-ui.md) | Platform and quality | 76.1% | L S |
-| 56 | [Open / close / focus apps](56-open-close-focus-apps.md) | Desktop control | 76.8% | T S |
-| 57 | [Action Kernel (voice file control, quarantine delete, undo)](57-action-kernel-voice-file-control-quarantine-delete-undo.md) | Desktop control | 77.0% | L |
-| 58 | [Security: keychain, PII filter, sealed memory](58-security-keychain-pii-filter-sealed-memory.md) | Platform and quality | 77.4% | L |
-| 59 | [Keep-awake](59-keep-awake.md) | Agent control | 78.0% | L |
-| 60 | [Memory core (encrypted store, ranked recall, context pack)](60-memory-core-encrypted-store-ranked-recall-context-pack.md) | Memory and proactive | 78.5% | L |
+| 45 | [Voice personas + offline twin swap](45-voice-personas-offline-twin-swap.md) | Voice front end | 73.8% | L |
+| 46 | [Agent hooks (Claude, Codex, Antigravity, Cursor, Gemini, OpenCode, Aider, Devin, Windsurf, Kilo, Copilot)](46-agent-hooks-claude-codex-antigravity-cursor-gemini-opencode-.md) | Agent control | 74.0% | L |
+| 47 | [TTS volume lease / restore](47-tts-volume-lease-restore.md) | Platform and quality | 74.5% | L |
+| 48 | [Ask-first shutdown / sleep / restart](48-ask-first-shutdown-sleep-restart.md) | Agent control | 74.8% | L |
+| 49 | [Gated commit + draft PR](49-gated-commit-draft-pr.md) | Agent control | 75.0% | L |
+| 50 | [Resource footprint (RAM / CPU / battery)](50-resource-footprint-ram-cpu-battery.md) | Platform and quality | 75.3% | T S |
+| 51 | [Window tiling + display off](51-window-tiling-display-off.md) | Desktop control | 75.7% | L |
+| 52 | [9Router (Cerebras > Groq > Gemini > Worker)](52-9router-cerebras-groq-gemini-worker.md) | Understanding | 76.0% | T S |
+| 53 | [Command Hub / settings UI](53-command-hub-settings-ui.md) | Platform and quality | 76.1% | L S |
+| 54 | [Main centre / 17 sub-centres validation](54-main-centre-17-sub-centres-validation.md) | Understanding | 76.5% | T |
+| 55 | [Security: keychain, PII filter, sealed memory](55-security-keychain-pii-filter-sealed-memory.md) | Platform and quality | 77.4% | L |
+| 56 | [Shortcut map + action router](56-shortcut-map-action-router.md) | Desktop control | 77.8% | L |
+| 57 | [Maps / Places / Directions](57-maps-places-directions.md) | Integrations | 77.8% | L |
+| 58 | [Keep-awake](58-keep-awake.md) | Agent control | 78.0% | L |
+| 59 | [Memory core (encrypted store, ranked recall, context pack)](59-memory-core-encrypted-store-ranked-recall-context-pack.md) | Memory and proactive | 78.5% | L |
+| 60 | [Open / close / focus apps](60-open-close-focus-apps.md) | Desktop control | 79.8% | T S |
 | 61 | [Architecture mapper](61-architecture-mapper.md) | Integrations | 79.9% | S |
 | 62 | [Deterministic intent parser (regex tier)](62-deterministic-intent-parser-regex-tier.md) | Understanding | 81.0% | S I |
 | 63 | [GitHub commands (PRs, merge, review)](63-github-commands-prs-merge-review.md) | Integrations | 81.3% | none |
@@ -71,4 +71,5 @@ One card per in-scope feature, in queue order (lowest raw score first). Generate
 | 65 | [Cloudflare Worker](65-cloudflare-worker.md) | Integrations | 82.5% | none |
 | 66 | [Global hotkey Ctrl+Space (call / cancel)](66-global-hotkey-ctrl-space-call-cancel.md) | Voice front end | 85.3% | none |
 | 67 | [TTS online (Edge, persistent connection)](67-tts-online-edge-persistent-connection.md) | Voice front end | 85.8% | none |
-| 68 | [Cloud STT (Groq Whisper turbo) + hallucination filter](68-cloud-stt-groq-whisper-turbo-hallucination-filter.md) | Voice front end | 87.7% | none |
+| 68 | [Action Kernel (voice file control, quarantine delete, undo)](68-action-kernel-voice-file-control-quarantine-delete-undo.md) | Desktop control | 86.0% | none |
+| 69 | [Cloud STT (Groq Whisper turbo) + hallucination filter](69-cloud-stt-groq-whisper-turbo-hallucination-filter.md) | Voice front end | 87.7% | none |

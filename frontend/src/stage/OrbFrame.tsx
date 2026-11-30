@@ -347,7 +347,9 @@ export function OrbFrame() {
   const ghostOrb = useGhostOrbShown(ghostActive);
   // Calibration can still force the orb on; otherwise Ghost follows its own
   // idle-hide policy and every other mode follows the assistant's flag.
-  const isShown = stageOverride === true ? true : ghostActive ? ghostOrb.shown : Boolean(visible);
+  // Hand mode: the orb is always on the display (its shape is the status), whatever else hides it.
+  const handOn = useAssistant((s) => s.orbSignals.handActive);
+  const isShown = stageOverride === true ? true : handOn ? stageOverride !== false : ghostActive ? ghostOrb.shown : Boolean(visible);
 
   // One-time bootstrap: voice runtime + orchestrator/tts-activity listeners
   // (previously wired in main.tsx / App.tsx's mount effect).
@@ -641,16 +643,13 @@ export function OrbFrame() {
     };
   }, [state]);
 
-  // Orb interactivity: when the state is active (not idle), the orb's
-  // rect becomes a stage hitbox so pointer events reach it (replaces the
-  // old `set_click_through` call on the `main` window).
+  // Orb interactivity: ONLY while animation calibration is open (drag / wheel resize). At any other time the orb is a
+  // picture with nothing to click, and an interactive orb rect (200x200 logical at the top centre) blocks every click
+  // under it: Brave's tabs and address bar included. Rust refuses it outside calibration too.
+  const calibrating = useAssistant((s) => !!s.calibrationTarget);
   useEffect(() => {
-    if (state === "idle" && !useAssistant.getState().calibrationTarget) {
-      tauriInvoke("set_orb_interactive", { interactive: false }).catch(() => {});
-      return;
-    }
-    tauriInvoke("set_orb_interactive", { interactive: true }).catch(() => {});
-  }, [state]);
+    tauriInvoke("set_orb_interactive", { interactive: calibrating }).catch(() => {});
+  }, [calibrating]);
 
   // The loading spinner is owned by Rust (`show_loading` / `hide_loading_for`, and `orchestrator_done` at the end
   // of a turn); LoadingIndicator.tsx renders from those stage events. This component used to echo every store
@@ -753,6 +752,13 @@ export function OrbFrame() {
     el.style.pointerEvents = shown ? "auto" : "none";
   };
   const frameRef = useRef<HTMLDivElement | null>(null);
+  // The agent island sits below the wake orb: tell it how far down the capsule reaches (0 when it is hidden or at the bottom).
+  useEffect(() => {
+    const pebble = capsuleStyle === "pebble";
+    const bottomCss = !rect ? 0 : pebble ? 105 : rect.y / (window.devicePixelRatio || 1) + rect.h / (window.devicePixelRatio || 1);
+    const reach = isShown && orbPosition === "top" ? Math.round(bottomCss + 4) : 0;
+    void tauriInvoke("agent_island_set_obstacle", { bottom: reach }).catch(() => {});
+  }, [rect, isShown, orbPosition, capsuleStyle]);
   useEffect(() => {
     console.log(`[ORB-FRAME] state: isShown=${isShown} pos=${orbPosition} (assistantVisible=${assistantVisible}, ghost=${ghostActive}, stageOverride=${stageOverride})`);
     applyRect(frameRef.current, rect, isShown, orbPosition);

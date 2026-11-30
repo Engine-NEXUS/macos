@@ -72,7 +72,7 @@ pub use windows_impl::*;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod windows_impl {
     use super::eased_steps;
-    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
+    use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
     use std::thread;
     use std::time::Duration;
     use tauri::Manager;
@@ -186,15 +186,6 @@ mod windows_impl {
         thread::sleep(Duration::from_millis(80));
         e.button(Button::Left, Direction::Click)
             .map_err(|e| format!("double-click 2: {e}"))
-    }
-
-    /// Vertical scroll by lines (positive = down). No cursor motion —
-    /// takeover-safe by construction.
-    #[allow(dead_code)]
-    pub fn scroll(lines: i32) -> Result<(), String> {
-        enigo()?
-            .scroll(lines, Axis::Vertical)
-            .map_err(|e| format!("mouse scroll: {e}"))
     }
 
     /// Drag from current position to a point (press → eased glide → release).
@@ -614,6 +605,20 @@ mod windows_impl {
 mod unix_stub {
     /// Non-Windows: mouse ghost is Windows-only for now (Ghost plan).
     pub fn current_pos() -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Non-Windows: UIA ghost clicks are Windows-only; callers report this instead of acting.
+    pub async fn ghost_click<R: tauri::Runtime>(
+        _app: tauri::AppHandle<R>,
+        _app_title: &str,
+        _element: &str,
+    ) -> Result<String, String> {
+        Err("Ghost clicks by element name are Windows-only for now.".to_string())
+    }
+
+    /// Non-Windows: no UIA element resolution; vision falls back to its screenshot path.
+    pub fn resolve_element(_name: &str) -> Option<crate::screen::UiElement> {
         None
     }
 }

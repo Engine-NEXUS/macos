@@ -579,9 +579,9 @@ pub async fn transcribe_samples<R: tauri::Runtime>(
 ///   * key present and cloud mode: Groq AND local both failed → connectivity.
 pub fn stt_unavailable_guidance(has_groq_key: bool, local_only: bool) -> &'static str {
     if !has_groq_key {
-        "I can't turn your speech into text, sir — my local speech engine isn't running. Add a free Groq key in Command Hub, Accounts, or install Python with the Moonshine package for offline speech."
+        "I can't understand speech yet, sir. Add a free Groq key in Command Hub, under API Keys, and I'll be ready."
     } else if local_only {
-        "I can't turn your speech into text, sir — speech is set to local only and the local engine isn't running. Turn off Local STT only in Command Hub to use Groq, or install Python with the Moonshine package."
+        "I can't understand speech right now, sir. Speech is set to this computer only, and the local engine isn't running. Turn off Local STT only in Command Hub, under Audio, to use Groq."
     } else {
         "I can't reach any speech engine right now, sir. Check your internet connection."
     }
@@ -1027,6 +1027,12 @@ fn is_known_command(text: &str) -> bool {
         || crate::watch_power::parse(text).is_some()
         || crate::power_cmd::parse_weak(text).is_some()
         || crate::power_cmd::parse_casual(text).is_some()
+}
+
+/// The hallucination filter for text that is only SHOWN while the user still speaks (live captions): the same rules as the
+/// final transcript, but none of its per-turn counters, logs or missed-intent records. None means "show nothing".
+pub(crate) fn interim_transcript(text: &str) -> Option<String> {
+    evaluate_transcript(text).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// `Ok(kept text)` or `Err(reason code)`.
@@ -1872,6 +1878,9 @@ mod tests {
             "Thank you. Open Chrome.",
             "Say goodbye.",
             "Good morning.",
+            // Live run 2026-11-14: dropped by the dictionary gate before the fix.
+            "Let's reverse engineer this website.",
+            "Reverse engineer this website.",
         ] {
             assert_eq!(apply_hallucination_filter(real), normalized(real), "'{real}' must pass");
         }

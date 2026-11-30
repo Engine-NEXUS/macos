@@ -8,7 +8,8 @@
 //!    caller in `mcp_client::call_tool`.
 //! 2. **Message text is data.** It is clipped, PII-redacted and stored as an
 //!    untrusted preview; it is never used to decide priority (only counts and
-//!    timestamps are) and never reaches a cloud model.
+//!    timestamps are) and never reaches a cloud model. (The sender's NAME is spoken aloud in an alert, and the
+//!    voice is a cloud service, so the name does leave the device then; the message text does not.)
 //! 3. **Quiet start.** First sight of a chat records its history statistics
 //!    and speaks nothing; only messages that arrive afterwards can interrupt.
 //!
@@ -295,6 +296,7 @@ pub struct WaAlert {
     pub why: String,
     pub urgency: AlertUrgency,
     pub gist: String,
+    pub last_ts: Option<i64>,
 }
 
 fn cursor_key(jid: &str) -> String {
@@ -406,6 +408,7 @@ pub fn apply(store: &Store, chats: &[ChatInfo], messages: &HashMap<String, Vec<C
                 why: sc.why,
                 urgency,
                 gist: gist(&text, 120),
+                last_ts: Some(c.last_ts),
             });
         }
     }
@@ -516,7 +519,7 @@ pub fn card_markdown(name: &str, msgs: &[ChatMsg]) -> String {
         let who = if m.from_me { "You" } else { name };
         md.push_str(&format!("- **{}**: {}\n", esc(who), esc(&gist(&m.text, 300))));
     }
-    md.push_str("\n---\nNEXUS did not mark this chat as read — the sender will not see blue ticks from this.\n");
+    md.push_str("\n---\nNEXUS did not mark this chat as read.\n");
     md
 }
 
@@ -697,10 +700,20 @@ fn fire<R: Runtime>(app: &AppHandle<R>, alerts: &[WaAlert]) {
     // restart. Now Medium repeats coalesce into one line per 5-minute window
     // (with a count-up after the lull) and High priority people still break
     // through.
+    let severity = match top.urgency {
+        AlertUrgency::Low => crate::notify_event::Severity::Low,
+        AlertUrgency::Medium => crate::notify_event::Severity::Medium,
+        AlertUrgency::High => crate::notify_event::Severity::High,
+        AlertUrgency::Critical => crate::notify_event::Severity::Critical,
+    };
+    let event_id = crate::notify_hub::publish_whatsapp(app, &top.name, &top.jid, top.last_ts, severity);
     let stamp = chrono::Utc::now().timestamp_millis();
     let id = format!("wa_{}_{}", top.jid, stamp);
     let key = format!("wa:{}", top.jid);
-    crate::proactive_policy::submit_event(app, id, text, urgency, Some(key));
+    crate::proactive_policy::submit_event(app, id.clone(), text, urgency, Some(key));
+    if let Some(ev_id) = event_id {
+        crate::proactive_policy::link_alert(&id, &ev_id);
+    }
 }
 
 pub fn start<R: Runtime>(app: AppHandle<R>) {
@@ -1027,7 +1040,7 @@ mod tests {
 
     #[test]
     fn spoken_alerts_never_contain_the_message_text() {
-        let a = WaAlert { jid: "j".into(), name: "Asha".into(), score: 90, why: "".into(), urgency: AlertUrgency::High, gist: "my password is hunter2".into() };
+        let a = WaAlert { jid: "j".into(), name: "Asha".into(), score: 90, why: "".into(), urgency: AlertUrgency::High, gist: "my password is hunter2".into(), last_ts: None };
         let one = alert_text(&[a.clone()], Some("sir"));
         assert_eq!(one, "Asha sent you a message, sir. Say read that message to hear it.");
         assert!(!one.contains("hunter2"));
@@ -1171,5 +1184,21 @@ mod tests {
         assert!(t.reachable && t.paired && t.has_read_tools && t.format_ok, "{t:?}");
         assert_eq!(t.chats_parsed, 2);
         assert!(t.guarded_tools_present.contains(&"mark_read".to_string()) && t.guarded_tools_present.contains(&"send_presence".to_string()), "{t:?}");
+    }
+}
+
+/// The read-only promise is about what NEXUS asks the bridge to do. Whether the bridge's own read calls send receipts or
+/// presence is unverified (docs/testing/whatsapp-read-receipt-test.md), so no text may promise the sender sees nothing.
+#[cfg(test)]
+mod honest_wording_tests {
+    #[test]
+    fn nothing_promises_what_has_not_been_verified() {
+        let src = include_str!("wa.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!prod.contains("will not see blue ticks"), "an unverified guarantee");
+        assert!(prod.contains("NEXUS did not mark this chat as read."));
+        let panel = include_str!("../../../frontend/src/settings-sidebar/McpServersPanel.tsx");
+        assert!(!panel.contains("(no blue ticks)"), "the settings panel must not promise it either");
+        assert!(panel.contains("has not been verified yet"));
     }
 }

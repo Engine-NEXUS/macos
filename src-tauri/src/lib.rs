@@ -16,6 +16,11 @@ mod window_manager;
 // Smart Turn end-of-turn model — standalone prototype, not yet wired into capture.
 #[allow(dead_code)]
 pub(crate) mod turn_detect;
+pub(crate) mod turn_complete;
+pub(crate) mod turn_continue;
+pub(crate) mod turn_pending;
+pub(crate) mod barge_gate;
+pub(crate) mod barge_classify;
 // Silero VAD (Handy-derived) — used by the STT capture loop when "vadSilero" is on.
 pub(crate) mod vad;
 // Phase 8: directed-speech gate for open-mic (ghost hot-mic) turns
@@ -26,6 +31,7 @@ pub(crate) mod proactive_policy;
 pub(crate) mod notify;
 pub(crate) mod notify_brain;
 pub(crate) mod notify_event;
+pub(crate) mod notify_links;
 pub(crate) mod notify_hub;
 pub(crate) mod coderabbit_review;
 pub(crate) mod coderabbit_phrases;
@@ -34,6 +40,7 @@ pub(crate) mod background_tasks;
 pub(crate) mod notify_activation;
 pub(crate) mod notify_native;
 pub(crate) mod notify_open;
+pub(crate) mod notify_toast;
 pub(crate) mod notify_selftest;
 pub(crate) mod work_area;
 pub(crate) mod github_repo_index;
@@ -47,7 +54,12 @@ pub(crate) mod brand_logo;
 pub(crate) mod github_profile;
 pub(crate) mod screen_tour;
 pub(crate) mod site_probe;
+pub(crate) mod render_proxy;
+pub(crate) mod site_render;
+pub mod site_eval;
 pub(crate) mod reverse_scroll;
+pub(crate) mod scan_window;
+pub(crate) mod sidebar_keys;
 pub(crate) mod app_probe;
 pub(crate) mod reverse_engineer;
 // Kokoro-82M local TTS (replaces Piper) — see docs/research/jarvis-landscape/09
@@ -69,6 +81,7 @@ pub mod wake_eval;
 #[cfg(all(feature = "wakeword-oww", not(feature = "mock-wake")))]
 pub mod voice_eval;
 // Phase D: Speaker verification module (voice profile enrollment + cosine similarity)
+pub(crate) mod speaker_encoder;
 pub(crate) mod voice_profile;
 pub(crate) mod capture_audit;
 pub(crate) mod acoustic_profile;
@@ -77,7 +90,10 @@ mod tray;
 pub(crate) mod commands;
 mod command_executor;
 mod app_registry;
+pub(crate) mod sound_match;
+pub(crate) mod app_web_pref;
 pub(crate) mod action_kernel;
+pub(crate) mod action_receipt;
 pub(crate) mod wake_names;
 pub(crate) mod wake_dsp;
 pub mod intent_parser;
@@ -164,7 +180,12 @@ pub mod screen;
 pub mod shortcuts;
 pub(crate) mod telegram;
 pub(crate) mod command_center;
+pub(crate) mod flows;
 pub(crate) mod ghost_center;
+pub(crate) mod desktop_control;
+pub(crate) mod desktop_choices;
+#[cfg(target_os = "windows")]
+pub(crate) mod desktop_native;
 pub(crate) mod ghost_learning;
 pub(crate) mod nlu_update;
 pub(crate) mod power;
@@ -177,12 +198,27 @@ pub(crate) mod session_verdict;
 pub(crate) mod agent_followup;
 pub(crate) mod session_observer;
 pub(crate) mod watch_runner;
+pub(crate) mod battery_guard;
+pub(crate) mod stt_model;
+#[cfg(debug_assertions)]
+pub(crate) mod debug_mic;
 pub(crate) mod agent_tracker;
 pub(crate) mod agent_outcomes;
 pub(crate) mod agent_attention;
+pub(crate) mod agent_lifecycle;
+pub(crate) mod agent_lifecycle_runtime;
+#[cfg(target_os = "windows")]
+mod power_thread;
+// Agent Island: monitor (sessions, approvals, screen hold), the hover window, and the approval reply contract
+pub(crate) mod agent_autohook;
+pub(crate) mod agent_monitor;
+pub(crate) mod agent_island;
+pub(crate) mod agent_watching;
+pub(crate) mod agent_approval_reply;
 pub(crate) mod repo_review;
 pub(crate) mod pr_screen;
 pub(crate) mod early_hello;
+pub(crate) mod locked_probe;
 pub(crate) mod early_orb;
 pub(crate) mod howto;
 pub(crate) mod email_brief;
@@ -192,6 +228,11 @@ pub(crate) mod maps_panel;
 pub(crate) mod location;
 pub(crate) mod no_window;
 pub(crate) mod fares;
+pub(crate) mod directions;
+pub(crate) mod open_routing;
+pub(crate) mod reminder;
+pub(crate) mod voice_reminders;
+pub(crate) mod quiet;
 pub(crate) mod place_card;
 pub(crate) mod power_close;
 pub(crate) mod window_tile;
@@ -263,7 +304,7 @@ fn cleanup_webview2_profile() {
         Ok(v) => v,
         Err(_) => return,
     };
-    let base = std::path::PathBuf::from(&local_appdata).join("com.nexus.assistant");
+    let base = std::path::PathBuf::from(&local_appdata).join(crate::app_dirs::APP_ID);
     let webview_dir = base.join("EBWebView");
 
     // Reset only when the build type changed (dev <-> release). Doing it on every start
@@ -299,7 +340,7 @@ fn reset_webview2_profile(webview_dir: &std::path::Path) {
     // we use PowerShell to find processes by command-line match and kill
     // them. This is the most reliable approach on Windows.
     let ps_script = r#"
-        $target = 'com.nexus.assistant\EBWebView'
+        $target = $env:NEXUS_WEBVIEW_TARGET
         $procs = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Where-Object { $_.CommandLine -like "*$target*" }
         if ($procs) {
@@ -313,6 +354,7 @@ fn reset_webview2_profile(webview_dir: &std::path::Path) {
 
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .env("NEXUS_WEBVIEW_TARGET", format!("{}\\EBWebView", crate::app_dirs::APP_ID))
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .output();
 
@@ -403,7 +445,7 @@ fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,nexus=debug"));
     #[cfg(target_os = "windows")]
     if no_stdout() {
-        if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("com.nexus.assistant").join("logs")) {
+        if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(crate::app_dirs::APP_ID).join("logs")) {
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join("nexus.log");
             if std::fs::metadata(&file).map(|m| m.len() > 5_000_000).unwrap_or(false) {
@@ -435,6 +477,7 @@ pub fn run() {
     }
     // The greeting at logon: waits for the desktop, then plays a cached clip while the rest of the app is still starting.
     early_hello::start_if_logon();
+    locked_probe::start_if_enabled();
 
     // ─── WebView2 stale profile cleanup ───────────────────────────────
     //
@@ -462,6 +505,9 @@ pub fn run() {
     // secondary one falls through to the single-instance plugin, which hands the request to
     // the running instance and exits.
     let primary = crate::boot::claim_primary_instance();
+    // The shared Windows boot mutex belongs to the personal instance too. Never touch its WebView.
+    // Session refusal happens first in setup, AFTER the single-instance plugin has had
+    // the chance to deliver a same-profile OAuth/notification activation and exit.
     #[cfg(target_os = "windows")]
     if primary {
         cleanup_webview2_profile();
@@ -482,14 +528,14 @@ pub fn run() {
                 return;
             }
             // Handle deep-link redirects on Windows/Linux (passed as CLI arg)
-            if let Some(url) = args.iter().find(|a| a.starts_with("nexus://")) {
+            if let Some(url) = args.iter().find(|a| a.starts_with(&format!("{}://", crate::app_dirs::DEEP_LINK_SCHEME))) {
                 tracing::info!("single-instance: deep-link callback received");
                 if let Some(event_id) = crate::notify_activation::parse_activation(url) {
                     let app_clone = app.clone();
                     tauri::async_runtime::spawn(crate::notify_hub::activate(app_clone, event_id));
                     return;
                 }
-                if url == "nexus://settings" {
+                if url == &format!("{}://settings", crate::app_dirs::DEEP_LINK_SCHEME) {
                     // Open settings sidebar via deep link
                     let app_clone = app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -519,10 +565,7 @@ pub fn run() {
             }
 
             if is_setup {
-                if let Ok(win) = crate::dyn_windows::get_or_create_window(&app, crate::dyn_windows::WindowConfig::setup()) {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                let _ = crate::commands::open_setup_window(app.clone());
             } else if is_settings {
                 // Open the settings sidebar (liquid-glass, 720x1000)
                 let app_clone = app.clone();
@@ -552,7 +595,11 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
 
-    builder.setup(|app| {
+    builder.setup(move |app| {
+        if cfg!(feature = "contributor") && (!primary || !crate::app_dirs::claim_contributor_session()) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse,
+                "Another NEXUS session or sidecar is active; contributor launch refused. No process was stopped.").into());
+        }
         crate::boot::mark("setup_begin");
         stt_diagnostics::start_retention_sweep(app.handle());
         // Stage FIRST (docs/features/123, P3): WebView2's cold start (~8 s) now overlaps the rest of setup
@@ -631,7 +678,7 @@ pub fn run() {
             // macOS uses Info.plist CFBundleURLTypes (already configured).
             #[cfg(desktop)]
             {
-                let _ = app.deep_link().register("nexus");
+                let _ = app.deep_link().register(crate::app_dirs::DEEP_LINK_SCHEME);
             }
 
             // ─── Autostart: respect settings.autostart ───────────────────
@@ -646,6 +693,8 @@ pub fn run() {
             //
             // The autostart setting is read from settings.json. If the file
             // doesn't exist yet (first run), we default to enabled.
+            // Contributor launches must not register, remove or overwrite the personal logon task.
+            if !cfg!(feature = "contributor") {
             let autostart_enabled = {
                 let dir = app.path().app_data_dir();
                 let settings_path = dir
@@ -781,6 +830,8 @@ pub fn run() {
                 }
             }
 
+            }
+
             // Tray menu.
             crate::boot::mark("setup_before_tray");
             tray::setup(app.handle())?;
@@ -844,6 +895,7 @@ pub fn run() {
                             tracing::info!("system resumed from sleep (gap {gap:?})");
                             // The renderer was frozen: do not call its stale heartbeat a blackout.
                             stage::note_resume();
+                            agent_attention::note_sleep(agent_hooks::now_ms());
                             // Speech that was in flight when the machine went to sleep must not play hours later.
                             orchestrator::request_barge_in("resume-from-sleep");
                             memcore::briefing::on_resume(app_for_resume.clone(), gap.as_secs());
@@ -859,19 +911,31 @@ pub fn run() {
             {
                 let state_for_tts = meeting_state.clone();
                 let app_for_tts = app.handle().clone();
+                // Counts "tts-started" events. A "tts-ended" that is followed by a newer start within its grace
+                // period is the end of the PREVIOUS utterance (stopping one sends it just before the next begins):
+                // acting on it would lift the speaking flag 0.5 s into the new reply.
+                let tts_starts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let starts_on_start = tts_starts.clone();
                 app.handle().listen("tts-started", move |_event| {
+                    starts_on_start.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     state_for_tts.set_tts_playing(true);
-                    tracing::debug!("meeting: TTS started — suppressing wake detection");
+                    tracing::debug!("meeting: TTS started - suppressing wake detection");
                 });
 
                 let state_for_tts_end = meeting_state.clone();
                 app.handle().listen("tts-ended", move |_event| {
-                    // Don't immediately resume — wait 500ms for audio to settle
+                    // Don't immediately resume - wait 500ms for audio to settle
                     let state = state_for_tts_end.clone();
+                    let starts_seen = tts_starts.load(std::sync::atomic::Ordering::SeqCst);
+                    let starts = tts_starts.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        state.set_tts_playing(false);
-                        tracing::debug!("meeting: TTS ended — resuming wake detection");
+                        if tts::tts_end_applies(starts_seen, starts.load(std::sync::atomic::Ordering::SeqCst)) {
+                            state.set_tts_playing(false);
+                            tracing::debug!("meeting: TTS ended - resuming wake detection");
+                        } else {
+                            tracing::debug!("meeting: a newer TTS started during the grace period - the old end is ignored");
+                        }
                     });
                     let _ = app_for_tts;
                 });
@@ -931,22 +995,40 @@ pub fn run() {
                     }
                 });
             }
-            webhook::spawn_listener(app.handle().clone());
+            let startup_flag = |key: &str| {
+                app.path().app_data_dir().map(|d| memcore::flag(&d, key, true)).unwrap_or(true)
+            };
+            if startup_flag("webhookListener") {
+                webhook::spawn_listener(app.handle().clone());
+            } else {
+                tracing::info!("webhook listener off (Features page)");
+            }
             focus_throttle::spawn(app.handle());
-            keep_awake::start_working_poller(); // screen stays awake while a ghost drill/request is running
+            stt_stream::init(app.handle().clone());
+            battery_guard::spawn(app.handle());
+            #[cfg(debug_assertions)]
+            debug_mic::start(); // test hook, debug builds only: inert unless NEXUS_FAKE_MIC_DIR is set
+            if startup_flag("keepAwakePoller") {
+                keep_awake::start_working_poller(); // screen stays awake while a ghost drill/request is running
+            }
             agent_watch::start_idle_monitor(); // kills the Node sidecar after 10 min with no active watch
             google::sentinel::start_sentinel_poller(app.handle().clone());
             proactive_policy::start_ticker(app.handle().clone()); // releases deferred alerts at breakpoints
             memcore::resume::start_recorder(app.handle().clone()); // 30 s foreground-window resume points
             memcore::briefing::start_boot_briefing(app.handle().clone()); // once-a-day spoken "where you left off"
             agent_attention::start(app.handle().clone()); // "Codex needs your input, sir" + what happened while you were away
+            agent_autohook::start(app.handle().clone()); // finds installed coding agents and connects them (setting agentAutoHook)
+            agent_monitor::start(app.handle().clone()); // Agent Island: running agents, permission cards, screen on while they work
             memcore::routines::start_suggester(app.handle().clone()); // offers a routine when it notices a repeated sequence
             memcore::curator::start_curator(app.handle().clone()); // daily idle upkeep: retire unused routines, keep used profile facts
             memcore::review::start_reviewer(app.handle().clone()); // optional, default off: suggests profile facts for approval
+            notify_hub::restore_ledger(&app.handle().clone());
             memcore::scheduler::start(app.handle().clone()); // timetable slot reminders
             memcore::mailwatch::start(app.handle().clone()); // Gmail history.list watcher (idle until Google is connected)
             memcore::github_watch::start(app.handle().clone()); // GitHub Actions watcher (idle until GitHub token present)
             memcore::deploy_watch::start(app.handle().clone()); // Deploy watcher (idle until deploy tokens present)
+            voice_reminders::start(app.handle().clone()); // spoken reminders and timers: restores the saved ones, fires what is due
+            directions::start(app.handle().clone()); // "remind me to leave for X at 5 pm": checks saved trip reminders once a minute
             memcore::leavewatch::start(app.handle().clone()); // leave-by reminders (needs calendar + Routes key + saved home)
             memcore::leases::start(app.handle().clone()); // temporary action leases (auto-unblock)
             memcore::wa::start(app.handle().clone()); // WhatsApp priority watcher (read-only; off unless memcoreWhatsapp)
@@ -1081,7 +1163,9 @@ pub fn run() {
             // the first voice command answers with zero cold-start delay.
             // No-op for Groq cloud users (saves RAM).
             if let Ok(dir) = app.path().app_data_dir() {
-                crate::lazy_stt::spawn_prewarm(dir);
+                if memcore::flag(&dir, "sttPrewarm", true) {
+                    crate::lazy_stt::spawn_prewarm(dir);
+                }
             }
 
             // NLU sidecar is on-demand fallback only (never pre-warmed at boot
@@ -1100,9 +1184,9 @@ pub fn run() {
                     if let Some(event_id) = crate::notify_activation::parse_activation(url_str) {
                         let app_clone = handle.clone();
                         tauri::async_runtime::spawn(crate::notify_hub::activate(app_clone, event_id));
-                    } else if url_str.starts_with("nexus://oauth/") {
+                    } else if url_str.starts_with(&format!("{}://oauth/", crate::app_dirs::DEEP_LINK_SCHEME)) {
                         let _ = handle.emit("deep-link://oauth-callback", url_str);
-                    } else if url_str == "nexus://settings" {
+                    } else if url_str == format!("{}://settings", crate::app_dirs::DEEP_LINK_SCHEME) {
                         // Deep link to open settings sidebar
                         let app_clone = handle.clone();
                         tauri::async_runtime::spawn(async move {
@@ -1204,10 +1288,7 @@ pub fn run() {
                 // it's a stage-hosted div instead of its own window; it
                 // simply never shows itself during setup since nothing
                 // tells it to wake.
-                if let Ok(win) = crate::dyn_windows::get_or_create_window(app.handle(), crate::dyn_windows::WindowConfig::setup()) {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                let _ = crate::commands::open_setup_window(app.handle().clone());
             } else {
                 // ─── --background flag: silent tray-only startup ────────
                 //
@@ -1257,6 +1338,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            desktop_choices::ghost_pending_choice,
+            desktop_choices::ghost_cancel_choice,
+            desktop_choices::ghost_choose_control,
             window_manager::set_orb_interactive,
             window_manager::get_pending_orb_rect,
             window_manager::get_pending_orb_position,
@@ -1283,10 +1367,19 @@ pub fn run() {
             coderabbit_review::coderabbit_review_start,
             ai_review::ai_review_start,
             background_tasks::background_tasks_list,
+            reminder::reminder_list,
             ai_review::ai_review_job,
             coderabbit_review::coderabbit_set_context,
             notify_hub::notify_close_event,
             notify_hub::notify_event_ready,
+            notify_hub::notify_open_external,
+            notify_hub::notify_list_events,
+            notify_hub::notify_alert_open,
+            notify_hub::notify_alerts_clear,
+            notify_toast::get_pending_toast,
+            notify_toast::notify_toast_close,
+            notify_toast::notify_toast_fit,
+            notify_toast::notify_toast_click,
             mcp_client::mcp_connect_state,
             stage::stage_show,
             stage::stage_hide,
@@ -1298,6 +1391,8 @@ pub fn run() {
             ghost::ghost_exit,
             ghost::ghost_abort,
             ghost::get_pending_ghost_session,
+            stt_model::stt_model_status,
+            stt_model::stt_model_prefetch,
             ghost::ghost_drill_running,
             calibration::show_calibration_hud,
             calibration::preview_companion_hud,
@@ -1342,9 +1437,7 @@ pub fn run() {
             hand::hand_start,
             hand::hand_stop,
             hand::hand_status,
-            commands::open_orb_studio_window,
-            commands::close_orb_studio_window,
-            commands::set_orb_morphology,
+            orchestrator::dictation_active,
             commands::set_orb_capsule_style,
             commands::test_wake_orb,
             commands::preview_wake_sound,
@@ -1352,6 +1445,8 @@ pub fn run() {
             commands::voice_lock_enabled,
             commands::save_settings,
             commands::settings_patch,
+            commands::run_system_audit,
+            commands::notify_test,
             commands::export_settings,
             commands::import_settings,
             commands::memory_recall,
@@ -1399,6 +1494,7 @@ pub fn run() {
             commands::get_pending_sidebar_content,
             commands::show_sidebar_view,
             commands::set_sidebar_dock,
+            commands::set_sidebar_depth,
             commands::get_pending_sidebar_view,
             commands::get_pending_spatial,
             reverse_engineer::get_pending_stack,
@@ -1428,6 +1524,7 @@ pub fn run() {
             proactive_policy::proactive_snooze,
             commands::stop_stt_capture,
             commands::stt_capture_had_speech,
+            commands::follow_up_window_secs,
             commands::google_get_accounts,
             commands::google_connect_account,
             commands::google_connect_extended,
@@ -1440,10 +1537,8 @@ pub fn run() {
             stt::stt_filter_stats,
             stt_diagnostics::stt_diagnostics_list,
             stt_diagnostics::stt_diagnostics_delete,
-            stt_stream::stt_stream_start,
-            stt_stream::stt_stream_push_chunk,
-            stt_stream::stt_stream_stop,
             tts::speak_text,
+            commands::follow_up_window_secs,
             tts::speak_cached,
             speech_sync::speech_stage_register,
             speech_sync::speech_stage_ack,
@@ -1490,6 +1585,11 @@ pub fn run() {
             // Agent-completion watcher (Claude Code, Gemini CLI, Codex, Aider, Hermes, opencode)
             agent_watch::agent_watch_unavailable_reason,
             agent_watch::agent_watch_stop,
+            agent_monitor::agent_approval_decide,
+            agent_island::agent_island_mode,
+            agent_island::agent_island_set_obstacle,
+            agent_island::agent_island_snapshot,
+            agent_island::agent_island_preview,
             agent_watch::agent_watch_list_watches,
             // Live mode commands
             live::live_type_text,
@@ -1512,6 +1612,11 @@ pub fn run() {
             live::live_ghost_calibrate,
             // Phase D: OWW voice profile commands (speaker verification)
             commands::get_voice_profile_status,
+            commands::local_speech_status,
+            commands::install_local_speech,
+            commands::check_enrollment_mic_route,
+            commands::validate_enrollment_clip,
+            commands::record_enrollment_clip_native,
             commands::enroll_voice,
             commands::delete_voice_profile,
             // Selective hitbox registry (live_glass) & Adaptive Luminance commands.

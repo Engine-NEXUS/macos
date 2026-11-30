@@ -45,6 +45,8 @@ pub struct LeaveEvent {
     pub summary: String,
     pub location: String,
     pub start_epoch: i64,
+    pub html_link: Option<String>,
+    pub meet_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +93,8 @@ pub fn candidate_events(events: &[CalendarEvent], now: i64, horizon_secs: i64) -
                 summary: e.summary.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect(),
                 location: loc.chars().take(160).collect(),
                 start_epoch: start,
+                html_link: e.html_link.clone(),
+                meet_url: e.meet_url.clone(),
             })
         })
         .collect()
@@ -120,17 +124,40 @@ pub fn decide(ev: &LeaveEvent, eta_secs: i64, now: i64, address: Option<&str>) -
     let at = clock_label(ev.start_epoch);
     let trip = format!("It's about {eta_min} minute{} from home and starts at {at}.", if eta_min == 1 { "" } else { "s" });
     let (urgency, text) = if now >= ev.start_epoch - eta_secs {
-        (AlertUrgency::High, format!("You're running late for {}{tail}. {trip}", ev.summary))
+        (AlertUrgency::High, format!("You're running late for {}{tail}. {trip}", super::explain::short_title(&ev.summary)))
     } else if now >= leave_at {
-        (AlertUrgency::High, format!("Time to leave for {}{tail}. {trip}", ev.summary))
+        (AlertUrgency::High, format!("Time to leave for {}{tail}. {trip}", super::explain::short_title(&ev.summary)))
     } else {
         let mins = (((leave_at - now) + 59) / 60).max(1);
         (
             AlertUrgency::Medium,
-            format!("Leave in about {mins} minute{} for {}{tail}. {trip}", if mins == 1 { "" } else { "s" }, ev.summary),
+            format!("Leave in about {mins} minute{} for {}{tail}. {trip}", if mins == 1 { "" } else { "s" }, super::explain::short_title(&ev.summary)),
         )
     };
     Some(Reminder { key: format!("{}:{}", ev.id, ev.start_epoch), urgency, text })
+}
+
+/// The countdown chip for a calendar event: kind "calendar", at the moment NEXUS will speak (the lead before the leave
+/// time). `None` when the trip time is not believable or the moment has already come (then `decide` speaks). Pure.
+pub fn leave_chip(ev: &LeaveEvent, eta_secs: i64, now: i64) -> Option<crate::reminder::ReminderEvent> {
+    if eta_secs <= 0 || eta_secs > MAX_ETA_SECS {
+        return None;
+    }
+    let alert_at = ev.start_epoch - eta_secs - BUFFER_SECS - LEAD_SECS;
+    if alert_at <= now {
+        return None;
+    }
+    let title: String = format!("Leave for {}", ev.summary).chars().take(crate::reminder::MAX_TITLE_CHARS).collect();
+    Some(crate::reminder::ReminderEvent {
+        id: format!("cal_{}", event_key(ev)).chars().take(64).collect(),
+        kind: "calendar".to_string(),
+        title,
+        at_ms: alert_at * 1000,
+        spoken: String::new(),
+        alert: format!("Time to leave for {}, sir.", ev.summary).chars().take(240).collect(),
+        source: "calendar".to_string(),
+        display: crate::reminder::Display::default(),
+    })
 }
 
 /// Stable per event and start time: a moved event reminds again, a re-read of the same event does not.
@@ -216,6 +243,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
         let mut etas: HashMap<String, (i64, Instant)> = HashMap::new();
         let mut failed: HashMap<String, Instant> = HashMap::new();
         let mut fired: HashSet<String> = HashSet::new();
+        let mut chips: Vec<String> = vec![];
         loop {
             tokio::time::sleep(Duration::from_secs(TICK_SECS)).await;
             let Ok(dir) = app.path().app_data_dir() else { continue };
@@ -231,6 +259,9 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
             )
             .is_some()
             {
+                for id in std::mem::take(&mut chips) {
+                    crate::reminder::cancel(&app, &id);
+                }
                 continue;
             }
             let (Some(home), Some(acct)) = (home, acct) else { continue };
@@ -279,11 +310,46 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                 let reminded = |k: &str| fired.contains(k) || already_fired(&dir, k);
                 due_reminders(&events, now, |id| etas.get(id).map(|(s, _)| *s), reminded, address.as_deref())
             };
+            // countdown chips for events whose leave time is known and still ahead; a moved or removed event loses its chip
+            let mut wanted: Vec<String> = vec![];
+            for ev in &events {
+                if fired.contains(&event_key(ev)) || ev.start_epoch - now > ETA_WINDOW_SECS {
+                    continue;
+                }
+                if let Some(chip) = etas.get(&ev.id).and_then(|(s, _)| leave_chip(ev, *s, now)) {
+                    wanted.push(chip.id.clone());
+                    crate::reminder::track(&app, chip);
+                }
+            }
+            for id in std::mem::take(&mut chips) {
+                if !wanted.contains(&id) {
+                    crate::reminder::cancel(&app, &id);
+                }
+            }
+            chips = wanted;
             for (k, r) in due {
                 fired.insert(k.clone());
                 mark_fired(&dir, &k);
                 tracing::info!("leavewatch: reminder {k}");
-                crate::proactive_policy::submit(&app, format!("leaveby_{}", r.key), r.text, r.urgency);
+                let alert_id = format!("leaveby_{}", r.key);
+                let event_id = if let Some(ev) = events.iter().find(|e| event_key(e) == k || e.id == r.key.split(':').next().unwrap_or("")) {
+                    let acct_email = acct.email.as_deref().unwrap_or("calendar");
+                    crate::notify_hub::publish_calendar(&app, acct_email, ev, &r.text, r.urgency)
+                } else {
+                    None
+                };
+                if let Some(ev) = events.iter().find(|e| event_key(e) == k) {
+                    if let Some(chip) = leave_chip(ev, 1, 0) {
+                        // only the id and wording matter here; the time is now
+                        let mut chip = chip;
+                        chip.at_ms = now * 1000;
+                        crate::reminder::fire_now(&app, chip, &r.text);
+                    }
+                }
+                crate::proactive_policy::submit(&app, alert_id.clone(), r.text.clone(), r.urgency);
+                if let Some(ev_id) = event_id {
+                    crate::proactive_policy::link_alert(&alert_id, &ev_id);
+                }
             }
         }
     });
@@ -305,11 +371,48 @@ mod tests {
             end_iso: start,
             location: loc.map(String::from),
             status: "confirmed".into(),
+            html_link: None,
+            meet_url: None,
         }
     }
 
     fn ev(start_offset: i64) -> LeaveEvent {
-        LeaveEvent { id: "e1".into(), summary: "Dentist".into(), location: "5 High St".into(), start_epoch: NOW + start_offset }
+        LeaveEvent {
+            id: "e1".into(),
+            summary: "Dentist".into(),
+            location: "5 High St".into(),
+            start_epoch: NOW + start_offset,
+            html_link: None,
+            meet_url: None,
+        }
+    }
+
+    #[test]
+    fn a_calendar_event_gets_a_chip_at_the_moment_nexus_will_speak() {
+        // starts in 60 min, 20 min trip: leave at 60-20-5 = 35 min, speak 5 min earlier = 30 min from now
+        let c = leave_chip(&ev(60 * 60), 20 * 60, NOW).unwrap();
+        assert_eq!(c.at_ms, (NOW + 30 * 60) * 1000);
+        assert_eq!((c.kind.as_str(), c.title.as_str(), c.source.as_str()), ("calendar", "Leave for Dentist", "calendar"));
+        assert_eq!(c.alert, "Time to leave for Dentist, sir.");
+        assert!(c.id.starts_with("cal_e1:"));
+        assert_eq!(crate::reminder::validate(&c, NOW * 1000, true), Ok(()));
+        // the same event with a longer trip speaks earlier, so its chip moves
+        assert!(leave_chip(&ev(60 * 60), 30 * 60, NOW).unwrap().at_ms < c.at_ms);
+        // when the moment has come `decide` speaks instead; no chip
+        assert!(leave_chip(&ev(30 * 60), 20 * 60, NOW).is_none());
+        // a wrong geocode or no trip time gives no chip
+        assert!(leave_chip(&ev(60 * 60), 0, NOW).is_none());
+        assert!(leave_chip(&ev(10 * 3600), MAX_ETA_SECS + 1, NOW).is_none());
+    }
+
+    #[test]
+    fn a_long_event_title_is_cut_for_the_chip_never_refused() {
+        let mut e = ev(3600);
+        e.summary = "x".repeat(200);
+        e.id = "y".repeat(100);
+        let c = leave_chip(&e, 600, NOW).unwrap();
+        assert_eq!((c.id.chars().count(), c.title.chars().count()), (64, 60));
+        assert_eq!(crate::reminder::validate(&c, NOW * 1000, true), Ok(()));
     }
 
     #[test]
@@ -368,7 +471,14 @@ mod tests {
     }
 
     fn lev(id: &str, start_offset: i64) -> LeaveEvent {
-        LeaveEvent { id: id.into(), summary: id.into(), location: "5 High St".into(), start_epoch: NOW + start_offset }
+        LeaveEvent {
+            id: id.into(),
+            summary: id.into(),
+            location: "5 High St".into(),
+            start_epoch: NOW + start_offset,
+            html_link: None,
+            meet_url: None,
+        }
     }
 
     #[test]
@@ -457,5 +567,17 @@ mod tests {
         // 1 minute trip is spoken in the singular.
         let r = decide(&ev(7 * 60), 30, NOW + 60, None).unwrap();
         assert!(r.text.contains("about 1 minute from home"), "{}", r.text);
+    }
+
+    #[test]
+    fn candidate_events_carries_links() {
+        let mut event_with_links = cal("with_links", 3600, Some("5 High St"));
+        event_with_links.html_link = Some("https://calendar.google.com/calendar/r/eventedit/123".into());
+        event_with_links.meet_url = Some("https://meet.google.com/abc-defg-hij".into());
+
+        let candidates = candidate_events(&[event_with_links], NOW, HORIZON_SECS);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].html_link.as_deref(), Some("https://calendar.google.com/calendar/r/eventedit/123"));
+        assert_eq!(candidates[0].meet_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
     }
 }

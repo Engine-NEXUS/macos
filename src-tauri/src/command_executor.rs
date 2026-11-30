@@ -92,6 +92,13 @@ pub enum Intent {
     /// Partial intent prompt (e.g. "What should I say to mummy?")
     #[serde(rename = "need_more_info")]
     NeedMoreInfo { prompt: String },
+    #[serde(rename = "set_app_web_pref")]
+    SetAppWebPref {
+        target: String,
+        pref: crate::app_web_pref::Pref,
+    },
+    #[serde(rename = "clear_app_web_pref")]
+    ClearAppWebPref { target: String },
     #[serde(rename = "unknown")]
     Unknown { raw: String },
     #[serde(other)]
@@ -113,6 +120,30 @@ pub async fn execute_command(intent: Intent) -> Result<CommandResult, String> {
     match intent {
         Intent::OpenUrl { target, url } => open_url(&target, &url),
         Intent::OpenApp { target } => resolve_and_open_app(&target),
+        Intent::SetAppWebPref { target, pref } => {
+            let display = app_display_name(&target.to_lowercase());
+            crate::app_web_pref::set(&target, pref);
+            let message = match pref {
+                crate::app_web_pref::Pref::Web => {
+                    format!("I'll always open {} in the browser, sir.", display)
+                }
+                crate::app_web_pref::Pref::App => {
+                    format!("I'll always open the {} app, sir.", display)
+                }
+            };
+            Ok(CommandResult {
+                success: true,
+                message,
+            })
+        }
+        Intent::ClearAppWebPref { target } => {
+            let display = app_display_name(&target.to_lowercase());
+            crate::app_web_pref::clear(&target);
+            Ok(CommandResult {
+                success: true,
+                message: format!("I've cleared your preference for {}, sir.", display),
+            })
+        }
         Intent::CloseApp { target } => close_app(&target),
         Intent::WhatsappChat { contact } => whatsapp_chat(&contact),
         Intent::Search { query } => open_search(&query),
@@ -303,6 +334,16 @@ fn plan_close(target: &str) -> ClosePlan {
     ClosePlan::Close { display, exe }
 }
 
+/// Process names an app really runs under when the registered executable is only a launcher.
+/// `calc.exe` starts the Store Calculator and exits, so "close calculator" found nothing to close
+/// (live log 2026-11-11 20:46:07) while its window was on screen.
+fn running_process_names(exe: &str) -> &'static [&'static str] {
+    match exe.to_ascii_lowercase().as_str() {
+        "calc.exe" => &["CalculatorApp.exe", "Calculator.exe"],
+        _ => &[],
+    }
+}
+
 /// Close an application by name. Windows: a polite `taskkill` (WM_CLOSE: the app can ask
 /// to save), never `/F` and never a name-substring kill. macOS: a polite AppleScript quit. Other Unix: `pkill -x`.
 fn close_app(target: &str) -> Result<CommandResult, String> {
@@ -315,7 +356,15 @@ fn close_app(target: &str) -> Result<CommandResult, String> {
     {
         // Polite close: posts WM_CLOSE to the app's windows, so unsaved work gets its
         // "save changes?" prompt. (It used to be `/F`, which loses that work.)
-        let output = crate::no_window::command("taskkill").args(["/IM", &exe_name]).output();
+        // Some apps are started by a small launcher and run under another name; try the real one first.
+        let mut output = crate::no_window::command("taskkill").args(["/IM", &exe_name]).output();
+        for real in running_process_names(&exe_name) {
+            let tried = crate::no_window::command("taskkill").args(["/IM", real]).output();
+            if matches!(&tried, Ok(o) if o.status.success()) {
+                output = tried;
+                break;
+            }
+        }
         match output {
             Ok(o) if o.status.success() => {
                 tracing::info!("closed app '{}' ({})", app_name, exe_name);
@@ -402,7 +451,7 @@ fn close_app(target: &str) -> Result<CommandResult, String> {
 fn whatsapp_chat(contact: &str) -> Result<CommandResult, String> {
     // Load contacts from nexus config dir
     let contacts_path = dirs_next::config_dir()
-        .map(|d| d.join("com.nexus.assistant").join("contacts.json"))
+        .map(|d| d.join(crate::app_dirs::APP_ID).join("contacts.json"))
         .or_else(|| dirs_next::home_dir().map(|h| h.join(".nexus").join("contacts.json")));
 
     // Try to find the contact in the local contacts file
@@ -474,6 +523,18 @@ fn is_safe_web_url(url: &str) -> bool {
         && !u.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn open_that(target: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let _ = target;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        open::that(target)
+    }
+}
+
 fn open_url(target: &str, url: &str) -> Result<CommandResult, String> {
     if !is_safe_web_url(url) {
         tracing::warn!("refused to open non-web URL for '{}'", target);
@@ -482,7 +543,7 @@ fn open_url(target: &str, url: &str) -> Result<CommandResult, String> {
             message: "I can only open web links from a voice command, sir.".to_string(),
         });
     }
-    match open::that(url.trim()) {
+    match open_that(url.trim()) {
         Ok(()) => {
             tracing::info!("opened URL for '{}': {}", target, url);
             Ok(CommandResult {
@@ -893,10 +954,16 @@ fn browser_key(keys: &str, label: &str) -> Result<CommandResult, String> {
         let _ = Command::new("xdotool").args(["key", keys]).spawn();
     }
     tracing::info!("browser key: {} ({})", keys, label);
+    // The window in front is not in the shortcut map, so nothing was checked: say what was done, not that it worked
+    // (a "new tab" said while Calculator was in front gave "New tab sir." with no tab, Group 1 run 2026-11-12).
     Ok(CommandResult {
         success: true,
-        message: format!("{} sir.", capitalize(label)),
+        message: unverified_key_line(label),
     })
+}
+
+fn unverified_key_line(label: &str) -> String {
+    format!("I sent the {label} shortcut, sir, but I can't confirm this app took it.")
 }
 
 /// Voice-driven browser hotkeys (orchestrator path). The deterministic
@@ -925,9 +992,30 @@ pub fn browser_close_tab_cmd(index: Option<u32>) -> Result<CommandResult, String
 //   3. If app is a known web service → OPEN as URL in browser
 //   4. If nothing found → "Didn't find that, sir."
 
+/// Truthful reply when the user prefers the app but none is installed: never claims it opened.
+fn pref_app_missing_message(display_name: &str, web_opened: bool) -> String {
+    if web_opened {
+        format!("I can't find the {display_name} app installed, sir, opening the website instead.")
+    } else {
+        format!("I can't find the {display_name} app installed, sir.")
+    }
+}
+
 pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String> {
     let start = std::time::Instant::now();
     tracing::info!("resolving app: {}", target);
+
+    let target_lower = target.to_lowercase();
+    let display_name = app_display_name(&target_lower);
+    let pref = crate::app_web_pref::get(target);
+
+    // Rule: Pref Web: open the website in the default/foreground browser, even if an app exists.
+    if pref == Some(crate::app_web_pref::Pref::Web) {
+        if let Some(url) = url_fallback(&target_lower) {
+            return open_url(&display_name, &url);
+        }
+        return open_url(&display_name, &format!("https://{}.com", target_lower));
+    }
 
     // Match-kind + installer gate: only an exact / resolved / well-covered
     // prefix match may launch. A guess ("mummy chat" -> Google Chat) is
@@ -935,7 +1023,7 @@ pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String
     // refused. Both return Ok(success: false) with a speakable message —
     // callers speak it instead of drilling or claiming "Ok sir.". Registry
     // misses still fall through to the legacy chain below.
-    let assessed = match crate::app_registry::assess_open_target(target) {
+    let mut assessed = match crate::app_registry::assess_open_target(target) {
         crate::app_registry::OpenAssessment::Refuse { message } => {
             return Ok(CommandResult { success: false, message });
         }
@@ -949,6 +1037,15 @@ pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String
             );
             return Ok(CommandResult { success: false, message });
         }
+        crate::app_registry::OpenAssessment::Pick { entries } => {
+            let choices: Vec<String> = entries.iter().map(|e| e.display_name.clone()).collect();
+            let message = crate::memcore::offer::pick_question(target, &choices);
+            crate::memcore::offer::set(
+                crate::memcore::offer::Offer::OpenAppPick { choices, spoken: target.trim().to_string() },
+                true,
+            );
+            return Ok(CommandResult { success: false, message });
+        }
         // Confident match: name it in the trace so the next live log
         // shows exactly which entry the gate approved before launching.
         crate::app_registry::OpenAssessment::Proceed(entry) => {
@@ -957,6 +1054,25 @@ pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String
         }
         crate::app_registry::OpenAssessment::ProceedLegacy => None,
     };
+
+    // On registry miss for an open request, do one force_refresh() (rate-limited to 60s) and retry
+    if assessed.is_none() && crate::app_registry::refresh_on_miss() {
+        if let crate::app_registry::OpenAssessment::Proceed(entry) = crate::app_registry::assess_open_target(target) {
+            assessed = Some(entry);
+        }
+    }
+
+    // Rule: Pref App but no app installed: say so truthfully ("I can't find the X app installed, sir, opening the website instead") - do not claim the app opened.
+    if pref == Some(crate::app_web_pref::Pref::App) && assessed.is_none() {
+        let web = url_fallback(&target_lower);
+        if let Some(url) = &web {
+            let _ = open_that(url);
+        }
+        return Ok(CommandResult {
+            success: false,
+            message: pref_app_missing_message(&display_name, web.is_some()),
+        });
+    }
 
     // Registry hit (O(1) HashMap + tiered match, ~0.1ms)
     if let Some(entry) = assessed {
@@ -970,6 +1086,7 @@ pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String
 
         // PRIORITY 1: Focus existing window if app is already running
         if app_registry::try_focus_existing(&entry) {
+            app_registry::count_use(&entry);
             app_registry::record_usage(target);
             return Ok(CommandResult {
                 success: true,
@@ -996,6 +1113,7 @@ pub(crate) fn resolve_and_open_app(target: &str) -> Result<CommandResult, String
         match app_registry::launch(&entry) {
             Ok(()) => {
                 app_registry::note_launched(&entry);
+                app_registry::count_use(&entry);
                 app_registry::record_usage(target);
                 return Ok(CommandResult {
                     success: true,
@@ -1582,7 +1700,7 @@ fn find_desktop_entry(name: &str) -> Option<String> {
 
 // ─── Tier 3: URL fallback ──────────────────────────────────────────────────
 
-fn url_fallback(target: &str) -> Option<String> {
+pub(crate) fn url_fallback(target: &str) -> Option<String> {
     let url_map: &[(&str, &str)] = &[
         ("gmail", "https://mail.google.com"),
         ("google mail", "https://mail.google.com"),
@@ -1676,6 +1794,20 @@ pub(crate) mod urlencoding {
 #[cfg(test)]
 mod safe_url_tests {
     use super::*;
+
+    #[test]
+    fn a_key_sent_to_an_unmapped_app_is_not_reported_as_done() {
+        let line = unverified_key_line("new tab");
+        assert!(line.contains("can't confirm"));
+        assert!(!line.starts_with("New tab"));
+    }
+
+    #[test]
+    fn calculator_is_closed_under_the_name_it_really_runs_as() {
+        assert_eq!(running_process_names("calc.exe"), ["CalculatorApp.exe", "Calculator.exe"]);
+        assert_eq!(running_process_names("CALC.EXE").len(), 2);
+        assert!(running_process_names("notepad.exe").is_empty());
+    }
 
     #[test]
     fn web_urls_pass() {
@@ -1842,5 +1974,14 @@ mod close_plan_tests {
             plan_close("zzqqxx"),
             ClosePlan::Close { display: "zzqqxx".into(), exe: "zzqqxx.exe".into() }
         );
+    }
+
+    #[test]
+    fn pref_app_missing_message_never_claims_the_app_opened() {
+        let with_web = pref_app_missing_message("YouTube", true);
+        assert_eq!(with_web, "I can't find the YouTube app installed, sir, opening the website instead.");
+        let without_web = pref_app_missing_message("Foo", false);
+        assert_eq!(without_web, "I can't find the Foo app installed, sir.");
+        assert!(!with_web.contains("Ok sir") && !without_web.contains("Opened"));
     }
 }

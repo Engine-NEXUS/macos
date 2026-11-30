@@ -92,7 +92,10 @@ pub async fn extract<R: Runtime>(
             crate::vision::mark_exhausted(&dir, "gemini");
             Err(ExtractError::Quota)
         }
-        Ok(crate::vision::JsonStep::Miss) => Err(ExtractError::Unreadable),
+        Ok(crate::vision::JsonStep::Offline) => Err(ExtractError::Timeout),
+        Ok(crate::vision::JsonStep::Miss)
+        | Ok(crate::vision::JsonStep::Rejected)
+        | Ok(crate::vision::JsonStep::Busy) => Err(ExtractError::Unreadable),
     }
 }
 
@@ -197,7 +200,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let settings = std::path::PathBuf::from(std::env::var("APPDATA").unwrap())
-            .join("com.nexus.assistant")
+            .join(crate::app_dirs::APP_ID)
             .join("settings.json");
         let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
         let key = json["geminiApiKey"].as_str().filter(|k| !k.is_empty()).expect("no geminiApiKey in settings.json").to_string();
@@ -222,7 +225,7 @@ mod tests {
                 assert_eq!(picked.len(), 3, "expected DSA practice, Revision, Dinner");
             }
             crate::vision::JsonStep::Quota => panic!("quota"),
-            crate::vision::JsonStep::Miss => panic!("no usable answer"),
+            _ => panic!("no usable answer"),
         }
     }
 }

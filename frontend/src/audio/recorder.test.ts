@@ -10,10 +10,12 @@ import { useAssistant } from "../store/assistant";
 import {
   __testMissStreak,
   __testSetMissStreak,
+  followUpTurnAction,
   hideOrbIfIdle,
   isAdministratorControlText,
   nextMissAction,
   processTranscript,
+  resetMissStreak,
 } from "./recorder";
 
 describe("Administrator capture routing", () => {
@@ -123,11 +125,37 @@ describe("nextMissAction (approach E retry-with-escalation)", () => {
     expect(nextMissAction(5)).toBe("nag");
   });
 
+  it("a cancel or a fresh call clears an earlier miss, so the next silent press relistens and does not nag", () => {
+    __testSetMissStreak(1);
+    resetMissStreak();
+    expect(__testMissStreak()).toBe(0);
+    expect(nextMissAction(__testMissStreak() + 1)).toBe("relisten");
+  });
+
   it("streak helpers round-trip", () => {
     expect(__testMissStreak()).toBe(0);
     __testSetMissStreak(1);
     expect(__testMissStreak()).toBe(1);
     expect(nextMissAction(__testMissStreak())).toBe("relisten");
     __testSetMissStreak(0);
+  });
+});
+
+describe("followUpTurnAction (pure decision helper)", () => {
+  it("returns none when follow-up window is closed", () => {
+    expect(followUpTurnAction({ isFollowUpOpen: false, hasTranscript: false })).toBe("none");
+    expect(followUpTurnAction({ isFollowUpOpen: false, hasTranscript: true, gateAccepted: true })).toBe("none");
+  });
+
+  it("returns quiet_close_silence when follow-up window is open with empty transcript", () => {
+    expect(followUpTurnAction({ isFollowUpOpen: true, hasTranscript: false })).toBe("quiet_close_silence");
+  });
+
+  it("returns quiet_close_rejected when follow-up window transcript is rejected by gate", () => {
+    expect(followUpTurnAction({ isFollowUpOpen: true, hasTranscript: true, gateAccepted: false })).toBe("quiet_close_rejected");
+  });
+
+  it("returns accept when follow-up window transcript is accepted by gate", () => {
+    expect(followUpTurnAction({ isFollowUpOpen: true, hasTranscript: true, gateAccepted: true })).toBe("accept");
   });
 });

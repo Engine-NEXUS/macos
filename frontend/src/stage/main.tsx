@@ -6,11 +6,14 @@ import AnnotationCanvas from "./AnnotationCanvas";
 import { OrbFrame } from "./OrbFrame";
 import { LoadingIndicator } from "./LoadingIndicator";
 import { ResponseCaption } from "./ResponseCaption";
-import { LiveCaption } from "./LiveCaption";
+import { SpeechPill } from "./SpeechPill";
+import { ActionReceipt } from "./ActionReceipt";
 import { TourOverlay } from "./TourOverlay";
+import { AnalyseWave } from "./AnalyseWave";
 import { HandOverlay } from "./HandOverlay";
 import { NotifyExpand } from "./NotifyExpand";
 import { BackgroundTaskChip } from "./BackgroundTaskChip";
+import { ReminderRoll } from "./ReminderRoll";
 import { CaptionLiveRegion } from "./CaptionLiveRegion";
 import { initThemeSync } from "../sidebar/theme";
 
@@ -372,6 +375,7 @@ function StageApp() {
         {guideLabel}
       </div>
       <SpatialAnnotationLayer />
+      <AnalyseWave />
       <TourOverlay />
       <HandOverlay />
       <NotifyExpand />
@@ -379,8 +383,10 @@ function StageApp() {
       <OrbFrame />
       <LoadingIndicator />
       <BackgroundTaskChip />
+      <ReminderRoll />
       <ResponseCaption />
-      <LiveCaption />
+      <SpeechPill />
+      <ActionReceipt />
       <CaptionLiveRegion />
     </div>
   );

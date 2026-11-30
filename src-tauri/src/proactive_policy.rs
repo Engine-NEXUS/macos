@@ -57,6 +57,16 @@ const KEY_RING: usize = 200;
 const HIGH_KEY_COOLDOWN_MS: u64 = 120_000;
 /// Heads-up beat between the nudge event and the spoken line.
 pub const HEADS_UP_MS: u64 = 300;
+
+/// The beat before a spoken alert. The scripted logon sequence (hello, then the question) has none: it is one conversation, and
+/// every 300 ms there is dead air after the greeting.
+pub fn heads_up_ms(id: &str) -> u64 {
+    if id.contains("boot_") {
+        0
+    } else {
+        HEADS_UP_MS
+    }
+}
 /// How long the meeting TTS mute is lifted for one Critical line.
 pub const MEETING_OVERRIDE_MS: u64 = 30_000;
 
@@ -433,6 +443,14 @@ fn read_cfg<R: Runtime>(app: &AppHandle<R>) -> Config {
     }
 }
 
+/// Is the microphone the user's right now? A voice is being heard, or the user opened the mic themselves (hotkey,
+/// wake word, an answer window) and has not spoken yet. An alert spoken into that open mic was transcribed as
+/// if the user had said it and NEXUS answered its own greeting (live log 2026-11-11 20:25:53). A Ghost session
+/// keeps the mic open all the time, so there only a heard voice counts.
+fn mic_belongs_to_user(voice_heard: bool, capturing: bool, ghost_session: bool) -> bool {
+    voice_heard || (capturing && !ghost_session)
+}
+
 fn collect_signals<R: Runtime>(app: &AppHandle<R>) -> Signals {
     let (meeting, tts) = app
         .try_state::<std::sync::Arc<crate::meeting_detect::MeetingState>>()
@@ -440,9 +458,17 @@ fn collect_signals<R: Runtime>(app: &AppHandle<R>) -> Signals {
         .unwrap_or((false, false));
     let last = LAST_USER_ACTIVITY_MS.load(Ordering::Relaxed);
     Signals {
-        user_speaking: crate::wakeword_oww::stt_user_speaking(),
+        user_speaking: mic_belongs_to_user(
+            crate::wakeword_oww::stt_user_speaking(),
+            crate::wakeword_oww::stt_capturing(),
+            crate::ghost::session_active(),
+        ),
         nexus_speaking: tts,
-        working: crate::ghost::drill_running() || crate::orchestrator::has_active_request(),
+        working: crate::ghost::drill_running()
+            || crate::orchestrator::has_active_request()
+            || crate::turn_pending::is_pending()
+            // a question NEXUS just asked is waiting for its answer
+            || crate::memcore::offer::asked_within(std::time::Duration::from_secs(45)),
         meeting,
         focus: crate::focus_mode::paused(),
         idle_ms: if last == 0 { u64::MAX / 4 } else { now_ms().saturating_sub(last) },
@@ -457,7 +483,35 @@ pub fn presence_from(idle_secs: Option<u64>, locked: bool) -> bool {
     !locked && idle_secs.map_or(true, |s| s < AWAY_AFTER_SECS)
 }
 
-fn someone_is_here() -> bool {
+fn alert_links() -> &'static std::sync::Mutex<std::collections::VecDeque<(String, String)>> {
+    static LINKS: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<(String, String)>>> = std::sync::OnceLock::new();
+    LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)))
+}
+
+/// Link an alert id to a notify ledger event id (bounded to 64 items, oldest dropped).
+pub fn link_alert(alert_id: &str, event_id: &str) {
+    let Ok(mut links) = alert_links().lock() else { return };
+    if let Some(pos) = links.iter().position(|(a, _)| a == alert_id) {
+        links.remove(pos);
+    }
+    while links.len() >= 64 {
+        links.pop_front();
+    }
+    links.push_back((alert_id.to_string(), event_id.to_string()));
+}
+
+pub fn linked_event(alert_id: &str) -> Option<String> {
+    let links = alert_links().lock().ok()?;
+    links.iter().find(|(a, _)| a == alert_id).map(|(_, e)| e.clone())
+}
+
+pub fn on_spoken(alert_id: &str) {
+    if let Some(event_id) = linked_event(alert_id) {
+        crate::notify_hub::mark_spoken(&event_id);
+    }
+}
+
+pub(crate) fn someone_is_here() -> bool {
     presence_from(crate::memcore::resume::user_idle_secs(), !crate::early_hello::not_locked_now())
 }
 
@@ -486,8 +540,11 @@ fn execute<R: Runtime>(app: &AppHandle<R>, actions: Vec<Action>) {
                 }
                 let app2 = app.clone();
                 let line = format!("{}{}", lead_in.unwrap_or(""), text);
+                let beat = heads_up_ms(&id);
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(HEADS_UP_MS)).await;
+                    if beat > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(beat)).await;
+                    }
                     let req = format!("sentinel_{id}");
                     // Register with the main command center like any other
                     // turn — otherwise has_active_request() can't see this
@@ -506,6 +563,13 @@ fn execute<R: Runtime>(app: &AppHandle<R>, actions: Vec<Action>) {
                         crate::orchestrator::Subsystem::LocalCommand,
                     );
                     crate::orchestrator::speak_line(&app2, line, &req);
+                    on_spoken(&id);
+                    // A spoken mail alert is "told": the next briefing must not repeat it.
+                    if id.starts_with("mail_") {
+                        if let Ok(dir) = tauri::Manager::path(&app2).app_data_dir() {
+                            crate::memcore::briefing::on_alert_spoken(&dir, &id);
+                        }
+                    }
                 });
             }
         }
@@ -603,6 +667,15 @@ mod tests {
     }
     fn texts(a: &[Action]) -> Vec<String> {
         a.iter().filter_map(|x| if let Action::Speak { text, .. } = x { Some(text.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn an_open_mic_the_user_asked_for_holds_alerts_but_a_ghost_hot_mic_does_not() {
+        assert!(mic_belongs_to_user(true, false, false));
+        assert!(mic_belongs_to_user(false, true, false), "hotkey pressed, nothing said yet");
+        assert!(!mic_belongs_to_user(false, true, true), "ghost hot mic is always open");
+        assert!(mic_belongs_to_user(true, true, true));
+        assert!(!mic_belongs_to_user(false, false, false));
     }
 
     #[test]
@@ -957,5 +1030,286 @@ mod tests {
         let post_actions = e.tick(post_focus_t, &unfocused, &CFG);
         assert_eq!(speaks(&post_actions), vec!["m1"]);
         assert_eq!(e.pending_len(), 0);
+    }
+
+    #[test]
+    fn alert_links_and_speaking_marks_spoken() {
+        use crate::notify_event::{entity_key, event_id, Delivery, PrivacyClass, Provider, ReadState, Severity, Status, Target, SCHEMA_VERSION};
+        let target = Target::Repo {
+            host: "github.com".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+        };
+        let key = entity_key(Provider::GitHub, "gh-primary", &target, "build");
+        let id = event_id(&key, "1", Status::Failed);
+        let ev = crate::notify_event::NotifyEvent {
+            schema_version: SCHEMA_VERSION,
+            event_id: id.clone(),
+            entity_key: key,
+            provider: Provider::GitHub,
+            account_id: "gh-primary".into(),
+            kind: "build".into(),
+            status: Status::Failed,
+            severity: Severity::Medium,
+            occurred_at_ms: 1000,
+            observed_at_ms: 1000,
+            updated_at_ms: 1000,
+            title: "Build test".into(),
+            preview: "preview".into(),
+            privacy: PrivacyClass::Public,
+            target,
+            source_ref: "1".into(),
+            original_source_ref: "1".into(),
+            occurrences: 1,
+            delivery: Delivery::default(),
+            read: ReadState::Unread,
+            expires_at_ms: 50_000,
+            hints: Default::default(),
+        };
+        crate::notify_hub::record_test_event(ev);
+        assert!(!crate::notify_hub::is_spoken(&id));
+
+        // Link then simulate a Speak action marks spoken
+        link_alert("alert_test_1", &id);
+        on_spoken("alert_test_1");
+        assert!(crate::notify_hub::is_spoken(&id));
+
+        // An unlinked id does nothing
+        on_spoken("alert_unlinked_xyz");
+    }
+
+    #[test]
+    fn alert_links_map_is_bounded_to_64() {
+        for i in 0..100 {
+            link_alert(&format!("alt_{i}"), &format!("ev_{i}"));
+        }
+        // Oldest (0..36) must be dropped
+        assert_eq!(linked_event("alt_0"), None);
+        // Newest must be retained. The map is shared with other tests running in parallel, so the exact
+        // cut-off is not asserted, only that it never exceeds its cap.
+        assert_eq!(linked_event("alt_99"), Some("ev_99".to_string()));
+        assert!(alert_links().lock().map(|l| l.len() <= 64).unwrap_or(false));
+    }
+
+    #[test]
+    fn the_scripted_logon_lines_have_no_heads_up_beat_but_other_alerts_keep_it() {
+        assert_eq!(heads_up_ms("offer_boot_session"), 0);
+        assert_eq!(heads_up_ms("boot_hello_boot_1"), 0);
+        assert_eq!(heads_up_ms("boot_briefing"), 0);
+        assert_eq!(heads_up_ms("mail_deadline_7"), HEADS_UP_MS);
+    }
+}
+
+/// Replayed timelines: many scripted hours of changing signals and arriving alerts through the real
+/// `Engine`, checking the policy's promises on every spoken line and measuring its timing. The
+/// timelines are generated from a fixed seed (not recorded from a person); the numbers in
+/// `docs/testing/runs/proactive-policy-timeline-20261122.md` come from `timeline_metrics` below.
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        /// True with probability `per_10k / 10_000`.
+        fn chance(&mut self, per_10k: u64) -> bool {
+            self.below(10_000) < per_10k
+        }
+    }
+
+    const TICK_MS: u64 = 2_000;
+
+    #[derive(Default)]
+    struct Stats {
+        alerts: [u64; 4],
+        spoken: [u64; 4],
+        carded: [u64; 4],
+        latency_ms: [Vec<u64>; 4],
+        timelines: u64,
+        speaks: u64,
+    }
+
+    fn tier(u: AlertUrgency) -> usize {
+        match u {
+            AlertUrgency::Low => 0,
+            AlertUrgency::Medium => 1,
+            AlertUrgency::High => 2,
+            AlertUrgency::Critical => 3,
+        }
+    }
+
+    /// Run `n` timelines of `hours` each; panics on the first broken promise.
+    fn replay(n: u64, hours: u64, seed: u64, cfg: Config) -> Stats {
+        let mut st = Stats::default();
+        for t in 0..n {
+            let mut rng = Lcg(seed ^ (t + 1).wrapping_mul(0x9E3779B97F4A7C15));
+            let mut eng = Engine::new();
+            let mut sig = Signals { idle_ms: 120_000, ..Default::default() };
+            let mut live: std::collections::HashMap<String, (AlertUrgency, u64)> = Default::default();
+            let mut spoken_at: Vec<(u64, bool)> = Vec::new(); // (time, critical)
+            let total = hours * 3_600_000;
+            let mut now = 0u64;
+            let (mut meet_left, mut speak_left, mut nex_left, mut work_left, mut focus_left) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut next_id = 0u64;
+            while now < total + 2 * 3_600_000 {
+                let draining = now >= total;
+                let dec = |x: &mut u64| *x = x.saturating_sub(TICK_MS);
+                dec(&mut meet_left);
+                dec(&mut speak_left);
+                dec(&mut nex_left);
+                dec(&mut work_left);
+                dec(&mut focus_left);
+                if !draining {
+                    if meet_left == 0 && rng.chance(3) {
+                        meet_left = (5 + rng.below(26)) * 60_000;
+                    }
+                    if speak_left == 0 && rng.chance(150) {
+                        speak_left = (3 + rng.below(20)) * 1_000;
+                    }
+                    if nex_left == 0 && rng.chance(100) {
+                        nex_left = (3 + rng.below(25)) * 1_000;
+                    }
+                    if work_left == 0 && rng.chance(30) {
+                        work_left = (10 + rng.below(240)) * 1_000;
+                    }
+                    if focus_left == 0 && rng.chance(3) {
+                        focus_left = (2 + rng.below(11)) * 60_000;
+                    }
+                    if rng.chance(400) {
+                        sig.idle_ms = 0
+                    } else {
+                        sig.idle_ms = sig.idle_ms.saturating_add(TICK_MS)
+                    }
+                } else {
+                    sig.idle_ms = sig.idle_ms.saturating_add(TICK_MS);
+                }
+                sig.meeting = meet_left > 0;
+                sig.user_speaking = speak_left > 0;
+                sig.nexus_speaking = nex_left > 0;
+                sig.working = work_left > 0;
+                sig.focus = focus_left > 0;
+
+                let mut actions = Vec::new();
+                if !draining && rng.chance(30) {
+                    let u = match rng.below(100) {
+                        0..=9 => AlertUrgency::Low,
+                        10..=49 => AlertUrgency::Medium,
+                        50..=84 => AlertUrgency::High,
+                        _ => AlertUrgency::Critical,
+                    };
+                    next_id += 1;
+                    let id = format!("a{t}_{next_id}");
+                    live.insert(id.clone(), (u, now));
+                    st.alerts[tier(u)] += 1;
+                    let key = if rng.chance(3_000) { Some(format!("k{}", rng.below(4))) } else { None };
+                    actions.extend(eng.submit(
+                        Alert { id, text: "Sir, x".into(), urgency: u, event_key: key },
+                        now,
+                        &sig,
+                        &cfg,
+                    ));
+                } else {
+                    actions.extend(eng.tick(now, &sig, &cfg));
+                }
+
+                let speaks = actions.iter().filter(|a| matches!(a, Action::Speak { .. })).count();
+                assert!(speaks <= 1, "two lines in one tick at {now}");
+                for a in &actions {
+                    match a {
+                        Action::Speak { id, override_meeting, lead_in, .. } => {
+                            let (u, at) = live.remove(id).unwrap_or_else(|| panic!("{id} spoken twice or never submitted"));
+                            let waited = now - at;
+                            st.spoken[tier(u)] += 1;
+                            st.speaks += 1;
+                            st.latency_ms[tier(u)].push(waited);
+                            assert_ne!(u, AlertUrgency::Low, "a Low alert was spoken");
+                            assert_eq!(lead_in.is_some(), u == AlertUrgency::Critical, "only Critical says Urgent");
+                            if u == AlertUrgency::Critical {
+                                if sig.user_speaking || sig.nexus_speaking {
+                                    assert!(waited >= CRITICAL_WAIT_MS, "Critical talked over someone after only {waited} ms");
+                                }
+                                assert_eq!(*override_meeting, sig.meeting, "meeting override must match the meeting state");
+                                if sig.meeting {
+                                    assert!(cfg.critical_in_meeting, "Critical spoken in a meeting with the override off");
+                                }
+                                spoken_at.push((now, true));
+                            } else {
+                                assert!(!sig.meeting, "a {u:?} alert was spoken in a meeting");
+                                assert!(!sig.user_speaking && !sig.nexus_speaking, "{u:?} spoken over speech");
+                                assert!(!*override_meeting);
+                                if u == AlertUrgency::Medium {
+                                    assert!(!sig.focus && !sig.working, "Medium spoken during focus/work");
+                                    assert!(sig.idle_ms >= MEDIUM_IDLE_MS, "Medium spoken after only {} ms idle", sig.idle_ms);
+                                }
+                                let non_crit: Vec<u64> = spoken_at.iter().filter(|(_, c)| !c).map(|(t, _)| *t).collect();
+                                if let Some(last) = non_crit.last() {
+                                    assert!(now - last >= MIN_GAP_MS, "gap {} < {MIN_GAP_MS}", now - last);
+                                }
+                                let in_hour = non_crit.iter().filter(|t| now - **t < HOUR_MS).count();
+                                assert!(in_hour < MAX_PER_HOUR, "more than {MAX_PER_HOUR} non-critical lines in an hour");
+                                spoken_at.push((now, false));
+                            }
+                        }
+                        Action::Card { id, .. } => {
+                            let (u, _) = live.remove(id).unwrap_or_else(|| panic!("{id} carded twice or never submitted"));
+                            st.carded[tier(u)] += 1;
+                            if u == AlertUrgency::Critical {
+                                assert!(!cfg.critical_in_meeting, "Critical may only become a card when the meeting override is off");
+                            }
+                        }
+                    }
+                }
+                now += TICK_MS;
+            }
+            assert!(live.is_empty(), "{} alerts were neither spoken nor carded", live.len());
+            assert_eq!(eng.pending_len(), 0);
+            st.timelines += 1;
+        }
+        st
+    }
+
+    fn pct(v: &mut Vec<u64>, p: f64) -> u64 {
+        if v.is_empty() {
+            return 0;
+        }
+        v.sort_unstable();
+        v[((v.len() as f64 - 1.0) * p).round() as usize]
+    }
+
+    #[test]
+    fn every_promise_holds_on_300_replayed_timelines() {
+        let mut st = replay(300, 2, 0x4E45_5855_53, Config::default());
+        assert_eq!(st.timelines, 300);
+        assert!(st.speaks > 1_000, "the simulation must actually speak, got {}", st.speaks);
+        let p95 = pct(&mut st.latency_ms[3], 0.95);
+        assert!(p95 <= CRITICAL_WAIT_MS + 3 * TICK_MS, "Critical p95 {p95} ms");
+    }
+
+    #[test]
+    fn with_the_meeting_override_off_critical_waits_like_high() {
+        let st = replay(100, 2, 0xBEEF, Config { critical_in_meeting: false });
+        assert!(st.speaks > 300);
+    }
+
+    /// Prints the table recorded in docs/testing/runs.
+    /// `cargo test --lib timeline_metrics -- --nocapture --ignored`
+    #[test]
+    #[ignore = "prints the measurement for the run record"]
+    fn timeline_metrics() {
+        let mut st = replay(1_000, 2, 0x4E45_5855_53, Config::default());
+        println!("timelines={} simulated_hours={} lines_spoken={}", st.timelines, st.timelines * 2, st.speaks);
+        for (i, name) in ["Low", "Medium", "High", "Critical"].iter().enumerate() {
+            let (a, s, c) = (st.alerts[i], st.spoken[i], st.carded[i]);
+            let p50 = pct(&mut st.latency_ms[i], 0.5);
+            let p95 = pct(&mut st.latency_ms[i], 0.95);
+            let mx = st.latency_ms[i].iter().copied().max().unwrap_or(0);
+            println!("{name}: alerts={a} spoken={s} carded={c} wait_ms p50={p50} p95={p95} max={mx}");
+        }
     }
 }

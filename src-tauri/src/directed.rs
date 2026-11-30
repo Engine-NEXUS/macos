@@ -27,17 +27,24 @@ pub enum Origin {
     Direct = 0,
     /// Ghost hot-mic loop re-opened the mic by itself: speech may not be addressed to us.
     HotMic = 1,
+    /// Barge-in speech over TTS (bargeInNoWake onset).
+    Barge = 2,
 }
 
 impl Origin {
     pub fn parse(s: &str) -> Origin {
         match s.trim().to_ascii_lowercase().as_str() {
             "hot_mic" | "hotmic" | "hot-mic" => Origin::HotMic,
+            "barge" => Origin::Barge,
             _ => Origin::Direct,
         }
     }
-    fn from_u8(v: u8) -> Origin {
-        if v == 1 { Origin::HotMic } else { Origin::Direct }
+    pub(crate) fn from_u8(v: u8) -> Origin {
+        match v {
+            1 => Origin::HotMic,
+            2 => Origin::Barge,
+            _ => Origin::Direct,
+        }
     }
 }
 
@@ -54,6 +61,11 @@ pub fn set_capture_origin(o: Origin) {
 /// capture opened afterwards (the hot-mic loop re-opens immediately) cannot change the verdict.
 pub fn snapshot_turn_origin() {
     LAST_TURN_ORIGIN.store(CAPTURE_ORIGIN.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// Origin of the capture that is open right now (read by the audio callback).
+pub fn current_capture_origin() -> Origin {
+    Origin::from_u8(CAPTURE_ORIGIN.load(Ordering::Relaxed))
 }
 
 pub fn last_turn_origin() -> Origin {
@@ -96,6 +108,10 @@ fn recent_spoken(now: Instant) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(crate) fn recent_spoken_snapshot() -> Vec<String> {
+    recent_spoken(Instant::now())
 }
 
 // ── engagement window ───────────────────────────────────────────────────────────────────────
@@ -213,7 +229,7 @@ const STOPWORDS: &[&str] = &[
 
 /// Fraction of the transcript's CONTENT words that appear in what we just said (needs >= 2 content
 /// words, otherwise 0 — one shared word is not an echo).
-fn echo_overlap(t: &[String], spoken: &[String]) -> f32 {
+pub(crate) fn echo_overlap(t: &[String], spoken: &[String]) -> f32 {
     let content: Vec<&String> = t.iter().filter(|w| !STOPWORDS.contains(&w.as_str())).collect();
     if content.len() < 2 {
         return 0.0;
@@ -271,7 +287,7 @@ const STARTERS: &[&str] = &[
 /// ("tell him", "tell her", "tell mom"), "tell" indicates side conversation.
 const TELL_TARGETS: &[&str] = &[
     "me", "us", "nexus", "claude", "codex", "gemini", "antigravity", "cursor", "aider", "opencode",
-    "devin", "windsurf", "kilo", "copilot", "agent",
+    "devin", "windsurf", "kilo", "copilot", "kiro", "agent",
 ];
 
 /// "tell" is a valid command starter only when addressed to NEXUS or a coding agent.
@@ -411,7 +427,8 @@ pub fn directed_gate<R: tauri::Runtime>(transcript: String, app: tauri::AppHandl
     let verdict = evaluate(&Input {
         transcript: &transcript,
         origin: last_turn_origin(),
-        parses_as_command: crate::intent_parser::parse_deterministic(&transcript).is_some(),
+        parses_as_command: crate::intent_parser::parse_deterministic(&transcript).is_some()
+            || crate::turn_continue::detect(&transcript) != crate::turn_continue::Continuation::None,
         spoken: &spoken,
         dictation_active: crate::orchestrator::is_dictation_active(),
         engaged: is_engaged(Instant::now()),
@@ -468,6 +485,23 @@ mod tests {
         assert!(c.accept && c.reason == "command");
         let d = evaluate(&Input { transcript: "so then we went to the market and bought apples", origin: Origin::HotMic, parses_as_command: false, spoken: &[], dictation_active: true, engaged: true, window_enabled: true });
         assert!(d.accept && d.reason == "dictation");
+    }
+
+    #[test]
+    fn continuation_phrases_accepted_as_command() {
+        let t = "complete this and run the tests";
+        let is_cmd = crate::intent_parser::parse_deterministic(t).is_some()
+            || crate::turn_continue::detect(t) != crate::turn_continue::Continuation::None;
+        let v = evaluate(&Input {
+            transcript: t,
+            origin: Origin::HotMic,
+            parses_as_command: is_cmd,
+            spoken: &[],
+            dictation_active: false,
+            engaged: true,
+            window_enabled: true,
+        });
+        assert!(v.accept && v.reason == "command");
     }
 
     #[test]
@@ -615,7 +649,7 @@ mod tests {
         let path = std::env::var("APPDATA")
             .map(std::path::PathBuf::from)
             .unwrap()
-            .join("com.nexus.assistant")
+            .join(crate::app_dirs::APP_ID)
             .join("missed_intents.jsonl");
         let Ok(text) = std::fs::read_to_string(&path) else {
             eprintln!("no missed_intents.jsonl — skipping");

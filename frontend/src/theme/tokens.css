@@ -158,16 +158,48 @@
   --stage-surface:       #151515;
   --stage-surface-live:  #a01e1e;
   --stage-text:          #f1f1f1;
+  --stage-text-white:    #ffffff;
   --stage-text-muted:    #9aa0aa;
   --stage-border:        #2b2b30;
   --stage-border-strong: #3a3a42;
   --stage-accent:        #8ab4ff;
   --stage-attention:     #ff7a4d;
   --stage-ok:            #5fd38a;
+  --stage-card-black:    #000000;
+  --stage-tile-light:    #e9e9ec;
   --stage-shadow:        0 6px 20px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14);
   /* The orb pouch: black in Dark, near-white in Light, like the classic capsule (the particles turn to black ink in Light). */
   --orb-surface:         #000000;
   --stage-shadow-lg:     0 10px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.14);
+  /* First-run onboarding drawn over the desktop (setup/onboarding.css): the veil tint, the ring at the orb, and the
+     depth of the coach card and the switch knob. Dark in every theme, like the other stage surfaces. */
+  --stage-veil:          #060608;
+  --stage-ring-edge:     rgba(255, 255, 255, 0.55);
+  --stage-ring-shadow:   0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 48px rgba(0, 0, 0, 0.45);
+  --stage-coach-shadow:  0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --stage-knob-shadow:   0 1px 3px rgba(0, 0, 0, 0.35);
+  /* The Agent Island code pane: a darker well with a small fixed syntax palette and diff colours (always dark,
+     like every stage surface). */
+  /* the reminder card is black and white in every theme */
+  --stage-white-12: rgba(255, 255, 255, 0.12);
+  --stage-white-16: rgba(255, 255, 255, 0.16);
+  --stage-white-20: rgba(255, 255, 255, 0.2);
+  --stage-white-25: rgba(255, 255, 255, 0.25);
+  --stage-white-60: rgba(255, 255, 255, 0.6);
+  --stage-black-20: rgba(0, 0, 0, 0.2);
+  --stage-black-35: rgba(0, 0, 0, 0.35);
+  --stage-code-bg:       #0d0e12;
+  --stage-linenum:       #4b5160;
+  --stage-syn-kw:        #c792ea;
+  --stage-syn-str:       #a5e075;
+  --stage-syn-num:       #f78c6c;
+  --stage-syn-fn:        #82aaff;
+  --stage-syn-type:      #ffcb6b;
+  --stage-syn-com:       #6b7280;
+  --stage-diff-add-bg:   #11301f;
+  --stage-diff-add-bar:  #2ea043;
+  --stage-diff-del-bg:   #3a1618;
+  --stage-diff-del-bar:  #e5534b;
 
   /* ── Typography ─────────────────────────────────────────────── */
   --nx-font: -apple-system, "Segoe UI", "Inter", Roboto, sans-serif;
@@ -257,4 +289,59 @@ select:focus-visible {
 }
 .orb-pebble-fill {
   fill: var(--orb-surface);
+}
+
+
+/* ── Tech Stack sidebar palette (monochrome console). Kept here so component CSS holds no literal colours. ── */
+.stack-view {
+  --sv-bg: #08090c;
+  --sv-card: #111317;
+  --sv-card2: #181b20;
+  --sv-line: #23262d;
+  --sv-line2: #323640;
+  --sv-text: #f4f5f7;
+  --sv-dim: #8b909c;
+  --sv-ink: #f4f5f7;      /* the one "accent": white on dark */
+  --sv-ink-on: #0b0c0f;   /* text on an ink-filled control */
+  --sv-track: #23262d;
+  --sv-radius: 20px;
+  --sv-radius-sm: 14px;
+  --sv-shadow: 0 10px 30px -18px rgba(0, 0, 0, 0.85);
+  /* grey ramp for the donut and the layer bars (kit colours are overridden inside this view) */
+  --kit-c0: #f4f5f7;
+  --kit-c1: #c3c6ce;
+  --kit-c2: #9aa0ac;
+  --kit-c3: #747a87;
+  --kit-c4: #565c69;
+  --kit-c5: #e0e2e7;
+  --kit-c6: #868c99;
+  --kit-c7: #3f4450;
+  --sv-shadow-ink: rgba(0, 0, 0, 0.55);
+  --sv-white: #ffffff;
+  --sv-mask-ink: #000;
+}
+[data-theme="light"] .stack-view {
+  --sv-bg: #ecedf0;
+  --sv-card: #ffffff;
+  --sv-card2: #f5f6f8;
+  --sv-line: #e2e4e9;
+  --sv-line2: #d0d4dc;
+  --sv-text: #0c0e14;
+  --sv-dim: #6a707d;
+  --sv-ink: #0c0e14;
+  --sv-ink-on: #ffffff;
+  --sv-track: #e4e6eb;
+  --sv-shadow: 0 12px 28px -22px rgba(12, 14, 20, 0.4);
+  --kit-c0: #0c0e14;
+  --kit-c1: #3a3f4b;
+  --kit-c2: #5b616e;
+  --kit-c3: #7d8390;
+  --kit-c4: #a1a6b1;
+  --kit-c5: #262a34;
+  --kit-c6: #6a707d;
+  --kit-c7: #c2c6ce;
+}
+
+:root {
+  --ui-tile-dark: #1f2937; /* dark tile behind near-white brand marks */
 }

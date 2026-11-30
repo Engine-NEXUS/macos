@@ -1,0 +1,610 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T00:00:00Z",
+  "title": "Design System: NEXUS",
+  "extensions": {
+    "colorMeta": {
+      "accent-solid": {
+        "role": "primary",
+        "displayName": "Signal Blue",
+        "canonical": "#0a6cf0",
+        "tonalRamp": [
+          "oklch(15% 0.200 259.2)",
+          "oklch(25% 0.200 259.2)",
+          "oklch(35% 0.200 259.2)",
+          "oklch(45% 0.200 259.2)",
+          "oklch(55% 0.200 259.2)",
+          "oklch(68% 0.200 259.2)",
+          "oklch(82% 0.200 259.2)",
+          "oklch(95% 0.200 259.2)"
+        ]
+      },
+      "accent-text": {
+        "role": "primary",
+        "displayName": "Soft Signal Blue",
+        "canonical": "#6cb0ff",
+        "tonalRamp": [
+          "oklch(15% 0.134 253.2)",
+          "oklch(25% 0.134 253.2)",
+          "oklch(35% 0.134 253.2)",
+          "oklch(45% 0.134 253.2)",
+          "oklch(55% 0.134 253.2)",
+          "oklch(68% 0.134 253.2)",
+          "oklch(82% 0.134 253.2)",
+          "oklch(95% 0.134 253.2)"
+        ]
+      },
+      "on-accent": {
+        "role": "primary",
+        "displayName": "On-Accent White",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.000 89.9)",
+          "oklch(25% 0.000 89.9)",
+          "oklch(35% 0.000 89.9)",
+          "oklch(45% 0.000 89.9)",
+          "oklch(55% 0.000 89.9)",
+          "oklch(68% 0.000 89.9)",
+          "oklch(82% 0.000 89.9)",
+          "oklch(95% 0.000 89.9)"
+        ]
+      },
+      "focus-ring": {
+        "role": "primary",
+        "displayName": "Focus Blue",
+        "canonical": "#8ab4ff",
+        "tonalRamp": [
+          "oklch(15% 0.117 261.6)",
+          "oklch(25% 0.117 261.6)",
+          "oklch(35% 0.117 261.6)",
+          "oklch(45% 0.117 261.6)",
+          "oklch(55% 0.117 261.6)",
+          "oklch(68% 0.117 261.6)",
+          "oklch(82% 0.117 261.6)",
+          "oklch(95% 0.117 261.6)"
+        ]
+      },
+      "surface-app": {
+        "role": "neutral",
+        "displayName": "Pitch Black",
+        "canonical": "#0a0a0c",
+        "tonalRamp": [
+          "oklch(15% 0.004 285.9)",
+          "oklch(25% 0.004 285.9)",
+          "oklch(35% 0.004 285.9)",
+          "oklch(45% 0.004 285.9)",
+          "oklch(55% 0.004 285.9)",
+          "oklch(68% 0.004 285.9)",
+          "oklch(82% 0.004 285.9)",
+          "oklch(95% 0.004 285.9)"
+        ]
+      },
+      "surface-card": {
+        "role": "neutral",
+        "displayName": "Card Black",
+        "canonical": "#141418",
+        "tonalRamp": [
+          "oklch(15% 0.008 285.6)",
+          "oklch(25% 0.008 285.6)",
+          "oklch(35% 0.008 285.6)",
+          "oklch(45% 0.008 285.6)",
+          "oklch(55% 0.008 285.6)",
+          "oklch(68% 0.008 285.6)",
+          "oklch(82% 0.008 285.6)",
+          "oklch(95% 0.008 285.6)"
+        ]
+      },
+      "surface-raised": {
+        "role": "neutral",
+        "displayName": "Raised Graphite",
+        "canonical": "#1e1e26",
+        "tonalRamp": [
+          "oklch(15% 0.015 285.2)",
+          "oklch(25% 0.015 285.2)",
+          "oklch(35% 0.015 285.2)",
+          "oklch(45% 0.015 285.2)",
+          "oklch(55% 0.015 285.2)",
+          "oklch(68% 0.015 285.2)",
+          "oklch(82% 0.015 285.2)",
+          "oklch(95% 0.015 285.2)"
+        ]
+      },
+      "surface-hover": {
+        "role": "neutral",
+        "displayName": "Hover Graphite",
+        "canonical": "#1e1e24",
+        "tonalRamp": [
+          "oklch(15% 0.011 285.5)",
+          "oklch(25% 0.011 285.5)",
+          "oklch(35% 0.011 285.5)",
+          "oklch(45% 0.011 285.5)",
+          "oklch(55% 0.011 285.5)",
+          "oklch(68% 0.011 285.5)",
+          "oklch(82% 0.011 285.5)",
+          "oklch(95% 0.011 285.5)"
+        ]
+      },
+      "surface-sunken": {
+        "role": "neutral",
+        "displayName": "Sunken Well",
+        "canonical": "#0f0f13",
+        "tonalRamp": [
+          "oklch(15% 0.008 285.5)",
+          "oklch(25% 0.008 285.5)",
+          "oklch(35% 0.008 285.5)",
+          "oklch(45% 0.008 285.5)",
+          "oklch(55% 0.008 285.5)",
+          "oklch(68% 0.008 285.5)",
+          "oklch(82% 0.008 285.5)",
+          "oklch(95% 0.008 285.5)"
+        ]
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "White Ink",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.000 89.9)",
+          "oklch(25% 0.000 89.9)",
+          "oklch(35% 0.000 89.9)",
+          "oklch(45% 0.000 89.9)",
+          "oklch(55% 0.000 89.9)",
+          "oklch(68% 0.000 89.9)",
+          "oklch(82% 0.000 89.9)",
+          "oklch(95% 0.000 89.9)"
+        ]
+      },
+      "ink-secondary": {
+        "role": "neutral",
+        "displayName": "Secondary Ink",
+        "canonical": "rgba(255, 255, 255, 0.72)"
+      },
+      "ink-tertiary": {
+        "role": "neutral",
+        "displayName": "Tertiary Ink",
+        "canonical": "rgba(255, 255, 255, 0.52)"
+      },
+      "ink-inverse": {
+        "role": "neutral",
+        "displayName": "Inverse Ink",
+        "canonical": "#000000",
+        "tonalRamp": [
+          "oklch(15% 0.000 0.0)",
+          "oklch(25% 0.000 0.0)",
+          "oklch(35% 0.000 0.0)",
+          "oklch(45% 0.000 0.0)",
+          "oklch(55% 0.000 0.0)",
+          "oklch(68% 0.000 0.0)",
+          "oklch(82% 0.000 0.0)",
+          "oklch(95% 0.000 0.0)"
+        ]
+      },
+      "border-subtle": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "rgba(255, 255, 255, 0.12)"
+      },
+      "border-strong": {
+        "role": "neutral",
+        "displayName": "Strong Hairline",
+        "canonical": "rgba(255, 255, 255, 0.40)"
+      },
+      "success-solid": {
+        "role": "status",
+        "displayName": "Success Fill",
+        "canonical": "#30d158",
+        "tonalRamp": [
+          "oklch(15% 0.200 147.0)",
+          "oklch(25% 0.200 147.0)",
+          "oklch(35% 0.200 147.0)",
+          "oklch(45% 0.200 147.0)",
+          "oklch(55% 0.200 147.0)",
+          "oklch(68% 0.200 147.0)",
+          "oklch(82% 0.200 147.0)",
+          "oklch(95% 0.200 147.0)"
+        ]
+      },
+      "success-text": {
+        "role": "status",
+        "displayName": "Success Ink",
+        "canonical": "#34d399",
+        "tonalRamp": [
+          "oklch(15% 0.153 163.2)",
+          "oklch(25% 0.153 163.2)",
+          "oklch(35% 0.153 163.2)",
+          "oklch(45% 0.153 163.2)",
+          "oklch(55% 0.153 163.2)",
+          "oklch(68% 0.153 163.2)",
+          "oklch(82% 0.153 163.2)",
+          "oklch(95% 0.153 163.2)"
+        ]
+      },
+      "warning-text": {
+        "role": "status",
+        "displayName": "Warning Ink",
+        "canonical": "#fbbf24",
+        "tonalRamp": [
+          "oklch(15% 0.164 84.4)",
+          "oklch(25% 0.164 84.4)",
+          "oklch(35% 0.164 84.4)",
+          "oklch(45% 0.164 84.4)",
+          "oklch(55% 0.164 84.4)",
+          "oklch(68% 0.164 84.4)",
+          "oklch(82% 0.164 84.4)",
+          "oklch(95% 0.164 84.4)"
+        ]
+      },
+      "danger-text": {
+        "role": "status",
+        "displayName": "Danger Ink",
+        "canonical": "#ff7b72",
+        "tonalRamp": [
+          "oklch(15% 0.163 25.8)",
+          "oklch(25% 0.163 25.8)",
+          "oklch(35% 0.163 25.8)",
+          "oklch(45% 0.163 25.8)",
+          "oklch(55% 0.163 25.8)",
+          "oklch(68% 0.163 25.8)",
+          "oklch(82% 0.163 25.8)",
+          "oklch(95% 0.163 25.8)"
+        ]
+      },
+      "danger-soft": {
+        "role": "status",
+        "displayName": "Danger Well",
+        "canonical": "rgba(239, 68, 68, 0.12)"
+      },
+      "light-surface-app": {
+        "role": "neutral",
+        "displayName": "Light App Grey",
+        "canonical": "#f8f9fa",
+        "tonalRamp": [
+          "oklch(15% 0.002 247.8)",
+          "oklch(25% 0.002 247.8)",
+          "oklch(35% 0.002 247.8)",
+          "oklch(45% 0.002 247.8)",
+          "oklch(55% 0.002 247.8)",
+          "oklch(68% 0.002 247.8)",
+          "oklch(82% 0.002 247.8)",
+          "oklch(95% 0.002 247.8)"
+        ]
+      },
+      "light-surface-card": {
+        "role": "neutral",
+        "displayName": "Light Card White",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.000 89.9)",
+          "oklch(25% 0.000 89.9)",
+          "oklch(35% 0.000 89.9)",
+          "oklch(45% 0.000 89.9)",
+          "oklch(55% 0.000 89.9)",
+          "oklch(68% 0.000 89.9)",
+          "oklch(82% 0.000 89.9)",
+          "oklch(95% 0.000 89.9)"
+        ]
+      },
+      "light-ink-primary": {
+        "role": "neutral",
+        "displayName": "Light Ink",
+        "canonical": "#111827",
+        "tonalRamp": [
+          "oklch(15% 0.032 264.7)",
+          "oklch(25% 0.032 264.7)",
+          "oklch(35% 0.032 264.7)",
+          "oklch(45% 0.032 264.7)",
+          "oklch(55% 0.032 264.7)",
+          "oklch(68% 0.032 264.7)",
+          "oklch(82% 0.032 264.7)",
+          "oklch(95% 0.032 264.7)"
+        ]
+      },
+      "light-accent-solid": {
+        "role": "primary",
+        "displayName": "Light Signal Blue",
+        "canonical": "#0062cc",
+        "tonalRamp": [
+          "oklch(15% 0.182 257.0)",
+          "oklch(25% 0.182 257.0)",
+          "oklch(35% 0.182 257.0)",
+          "oklch(45% 0.182 257.0)",
+          "oklch(55% 0.182 257.0)",
+          "oklch(68% 0.182 257.0)",
+          "oklch(82% 0.182 257.0)",
+          "oklch(95% 0.182 257.0)"
+        ]
+      },
+      "light-focus-ring": {
+        "role": "primary",
+        "displayName": "Light Focus Blue",
+        "canonical": "#1d4ed8",
+        "tonalRamp": [
+          "oklch(15% 0.200 264.4)",
+          "oklch(25% 0.200 264.4)",
+          "oklch(35% 0.200 264.4)",
+          "oklch(45% 0.200 264.4)",
+          "oklch(55% 0.200 264.4)",
+          "oklch(68% 0.200 264.4)",
+          "oklch(82% 0.200 264.4)",
+          "oklch(95% 0.200 264.4)"
+        ]
+      },
+      "light-border-strong": {
+        "role": "neutral",
+        "displayName": "Light Strong Hairline",
+        "canonical": "rgba(0, 0, 0, 0.52)"
+      },
+      "stage-surface": {
+        "role": "neutral",
+        "displayName": "Stage Black",
+        "canonical": "#151515",
+        "tonalRamp": [
+          "oklch(15% 0.000 89.9)",
+          "oklch(25% 0.000 89.9)",
+          "oklch(35% 0.000 89.9)",
+          "oklch(45% 0.000 89.9)",
+          "oklch(55% 0.000 89.9)",
+          "oklch(68% 0.000 89.9)",
+          "oklch(82% 0.000 89.9)",
+          "oklch(95% 0.000 89.9)"
+        ]
+      },
+      "orb-surface": {
+        "role": "neutral",
+        "displayName": "Orb Pouch",
+        "canonical": "#000000",
+        "tonalRamp": [
+          "oklch(15% 0.000 0.0)",
+          "oklch(25% 0.000 0.0)",
+          "oklch(35% 0.000 0.0)",
+          "oklch(45% 0.000 0.0)",
+          "oklch(55% 0.000 0.0)",
+          "oklch(68% 0.000 0.0)",
+          "oklch(82% 0.000 0.0)",
+          "oklch(95% 0.000 0.0)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "Title",
+        "purpose": "One per coach-card step; butler-voice headline."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Ledes under titles, max 60ch, secondary ink."
+      },
+      "control": {
+        "displayName": "Control",
+        "purpose": "Buttons, field labels, feature titles."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Notes, meta lines, field notes, quiet actions; tertiary ink."
+      },
+      "tag": {
+        "displayName": "Tag",
+        "purpose": "Outlined Beta and Connected pills."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Code and technical values (--nx-font-mono)."
+      }
+    },
+    "shadows": [
+      {
+        "name": "panel",
+        "value": "0 20px 50px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
+        "purpose": "--nx-glass-shadow: floating panels in themed windows (dark)."
+      },
+      {
+        "name": "stage",
+        "value": "0 6px 20px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.14)",
+        "purpose": "--stage-shadow: stage chips and cards on any wallpaper."
+      },
+      {
+        "name": "stage-lg",
+        "value": "0 10px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.14)",
+        "purpose": "--stage-shadow-lg: larger stage cards."
+      },
+      {
+        "name": "coach-card",
+        "value": "0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35)",
+        "purpose": "Onboarding coach card over the veiled desktop."
+      },
+      {
+        "name": "orb-ring",
+        "value": "0 0 0 1px rgba(0, 0, 0, 0.35), 0 18px 48px rgba(0, 0, 0, 0.45)",
+        "purpose": "Keeps the orb ring legible on bright desktops."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-standard",
+        "value": "cubic-bezier(0.4, 0, 0.2, 1)",
+        "purpose": "--nx-ease: default state transitions app-wide."
+      },
+      {
+        "name": "ease-spring",
+        "value": "cubic-bezier(0.34, 1.56, 0.64, 1)",
+        "purpose": "--nx-ease-spring: incumbent overshoot easing."
+      },
+      {
+        "name": "ease-onboarding",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "--ob-ease: exponential ease-out for onboarding travel, entrances and the handoff."
+      },
+      {
+        "name": "duration-fast",
+        "value": "150ms",
+        "purpose": "--nx-duration-fast; hover and colour changes."
+      },
+      {
+        "name": "duration",
+        "value": "250ms",
+        "purpose": "--nx-duration."
+      },
+      {
+        "name": "duration-slow",
+        "value": "400ms",
+        "purpose": "--nx-duration-slow."
+      },
+      {
+        "name": "handoff",
+        "value": "820ms (flight 1020ms)",
+        "purpose": "HANDOFF_MS: orb flight from card to ring; skipped under reduced motion."
+      },
+      {
+        "name": "spotlight",
+        "value": "900ms",
+        "purpose": "Spotlight radius and softness opening; 200ms under reduced motion."
+      },
+      {
+        "name": "card-in",
+        "value": "520ms",
+        "purpose": "Coach card entrance (14px rise, 0.985 scale)."
+      },
+      {
+        "name": "step-in",
+        "value": "380ms",
+        "purpose": "Each step body: 8px rise; reduced motion uses a 200ms fade."
+      },
+      {
+        "name": "ring-wait",
+        "value": "2.6s ease-in-out infinite",
+        "purpose": "Ring breathing while waiting for the wake word; off under reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "520px"
+      },
+      {
+        "name": "compact-height",
+        "value": "1280x720 class (ob-root--compact)"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one filled action per view: white ink with black text.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Begin</button>",
+      "css": ".ds-btn{font-family:var(--nx-font);font-size:13.5px;font-weight:560;padding:9px 16px;border-radius:9px;border:1px solid var(--ui-border-strong);background:transparent;color:var(--nx-text-primary);cursor:pointer;transition:background 150ms ease,opacity 150ms ease,transform 120ms ease}.ds-btn:active{transform:scale(0.98)}.ds-btn:focus-visible{outline:2px solid var(--ui-focus-ring);outline-offset:2px}.ds-btn-primary{background:var(--nx-text-primary);border-color:var(--nx-text-primary);color:var(--nx-text-inverse);padding:9px 20px}.ds-btn-primary:hover{opacity:0.88}"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Outlined action; hover fills with Hover Graphite.",
+      "html": "<button class=\"ds-btn-secondary\">Try again</button>",
+      "css": ".ds-btn-secondary{font-family:var(--nx-font);font-size:13.5px;font-weight:560;padding:9px 16px;border-radius:9px;border:1px solid var(--ui-border-strong);background:transparent;color:var(--nx-text-primary);cursor:pointer;transition:background 150ms ease,transform 120ms ease}.ds-btn-secondary:hover{background:var(--ui-surface-hover)}.ds-btn-secondary:active{transform:scale(0.98)}.ds-btn-secondary:focus-visible{outline:2px solid var(--ui-focus-ring);outline-offset:2px}"
+    },
+    {
+      "name": "Ghost Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Back and Stop: no outline, secondary ink.",
+      "html": "<button class=\"ds-btn-ghost\">Back</button>",
+      "css": ".ds-btn-ghost{font-family:var(--nx-font);font-size:13.5px;font-weight:560;padding:9px 16px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--nx-text-secondary);cursor:pointer;transition:background 150ms ease}.ds-btn-ghost:hover{background:var(--ui-surface-hover)}.ds-btn-ghost:focus-visible{outline:2px solid var(--ui-focus-ring);outline-offset:2px}"
+    },
+    {
+      "name": "Beta Tag",
+      "kind": "chip",
+      "refersTo": "tag-beta",
+      "description": "Outlined pill marking unfinished features; never a colour wash.",
+      "html": "<span class=\"ds-tag\">Beta</span> <span class=\"ds-tag ds-tag-ok\">Connected</span>",
+      "css": ".ds-tag{display:inline-flex;align-items:center;padding:1px 7px 2px;border:1px solid var(--ui-border-strong);border-radius:999px;font-family:var(--nx-font);font-size:10.5px;font-weight:600;letter-spacing:0.02em;color:var(--nx-text-secondary)}.ds-tag-ok{color:var(--ui-success-text);border-color:color-mix(in srgb,var(--ui-success-text) 55%,transparent)}"
+    },
+    {
+      "name": "Key Field",
+      "kind": "input",
+      "refersTo": "field-input",
+      "description": "Sunken text field; focus turns the border Focus Blue.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Groq key</span><input class=\"ds-input\" placeholder=\"gsk_...\"><span class=\"ds-field-note\">Stays on this PC.</span></label>",
+      "css": ".ds-field{display:flex;flex-direction:column;gap:6px;font-family:var(--nx-font);color:var(--nx-text-primary)}.ds-field-label{font-size:13.5px;font-weight:600}.ds-input{font:inherit;font-size:13.5px;padding:9px 12px;border-radius:9px;border:1px solid var(--ui-border-strong);background:var(--ui-surface-sunken);color:var(--nx-text-primary);transition:border-color 150ms ease}.ds-input::placeholder{color:var(--nx-text-tertiary)}.ds-input:focus{border-color:var(--ui-focus-ring);outline:none}.ds-field-note{font-size:12px;line-height:1.45;color:var(--nx-text-tertiary)}"
+    },
+    {
+      "name": "Coach Card",
+      "kind": "card",
+      "refersTo": "coach-card",
+      "description": "The single floating onboarding card: title, lede, sticky footer.",
+      "html": "<div class=\"ds-coach\"><div class=\"ds-coach-body\"><h1 class=\"ds-coach-title\">Good evening. I am NEXUS.</h1><p class=\"ds-coach-lede\">Allow me a few minutes to prepare things for you.</p></div><div class=\"ds-coach-foot\"><span></span><button class=\"ds-coach-primary\">Begin</button></div></div>",
+      "css": ".ds-coach{width:440px;max-width:100%;background:var(--ui-surface-card);border:1px solid var(--ui-border-subtle);border-radius:10px;box-shadow:0 24px 64px rgba(0,0,0,0.55),0 2px 6px rgba(0,0,0,0.35);font-family:var(--nx-font);color:var(--nx-text-primary);animation:ds-coach-in 520ms cubic-bezier(0.16,1,0.3,1) both}.ds-coach-body{padding:26px 26px 0}.ds-coach-title{font-size:23px;line-height:1.22;font-weight:620;letter-spacing:-0.012em;margin:0 0 10px}.ds-coach-lede{font-size:14px;line-height:1.58;color:var(--nx-text-secondary);margin:0}.ds-coach-foot{display:flex;justify-content:space-between;align-items:center;padding:16px 22px 20px;border-top:1px solid var(--ui-border-subtle);margin-top:16px}.ds-coach-primary{font:inherit;font-size:13.5px;font-weight:560;padding:9px 20px;border-radius:9px;border:1px solid var(--nx-text-primary);background:var(--nx-text-primary);color:var(--nx-text-inverse);cursor:pointer}.ds-coach-primary:hover{opacity:0.88}.ds-coach-primary:focus-visible{outline:2px solid var(--ui-focus-ring);outline-offset:2px}@keyframes ds-coach-in{from{opacity:0;transform:translateY(14px) scale(0.985)}to{opacity:1;transform:none}}@media (prefers-reduced-motion:reduce){.ds-coach{animation:none}}"
+    },
+    {
+      "name": "Voice Option",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "Radio row; selected gains a strong hairline and a Soft Signal Blue dot.",
+      "html": "<div class=\"ds-voice ds-voice-on\" role=\"radio\" aria-checked=\"true\" tabindex=\"0\"><span class=\"ds-voice-dot\"></span><span class=\"ds-voice-name\">JARVIS</span></div>",
+      "css": ".ds-voice{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:10px;border:1px solid transparent;font-family:var(--nx-font);font-size:14px;font-weight:600;color:var(--nx-text-primary);cursor:pointer;transition:background 150ms ease,border-color 150ms ease}.ds-voice:hover{background:var(--ui-surface-hover)}.ds-voice:focus-visible{outline:2px solid var(--ui-focus-ring);outline-offset:2px}.ds-voice-on{border-color:var(--ui-border-strong);background:var(--ui-surface-raised)}.ds-voice-dot{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--ui-border-strong)}.ds-voice-on .ds-voice-dot{border-color:var(--ui-accent-text);box-shadow:inset 0 0 0 3px var(--ui-surface-card),inset 0 0 0 7px var(--ui-accent-text)}"
+    },
+    {
+      "name": "Switch",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "Pill switch; checked fills Success, knob travels on the onboarding ease.",
+      "html": "<label class=\"ds-toggle\"><span>Start with Windows</span><input type=\"checkbox\" checked><span class=\"ds-switch\"></span></label>",
+      "css": ".ds-toggle{display:flex;align-items:center;gap:14px;font-family:var(--nx-font);font-size:13.5px;color:var(--nx-text-primary);cursor:pointer;position:relative}.ds-toggle input{position:absolute;opacity:0;width:1px;height:1px}.ds-switch{width:36px;height:21px;border-radius:999px;background:var(--ui-border-strong);position:relative;transition:background 200ms ease}.ds-switch::after{content:\"\";position:absolute;top:2.5px;left:2.5px;width:16px;height:16px;border-radius:50%;background:var(--ui-surface-card);box-shadow:0 1px 3px rgba(0,0,0,0.35);transition:transform 220ms cubic-bezier(0.16,1,0.3,1)}.ds-toggle input:checked+.ds-switch{background:var(--ui-success-solid)}.ds-toggle input:checked+.ds-switch::after{transform:translateX(15px)}.ds-toggle input:focus-visible+.ds-switch{outline:2px solid var(--ui-focus-ring);outline-offset:2px}"
+    },
+    {
+      "name": "Orb Ring",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "1px white ring at the real orb position; breathes while waiting for the wake word.",
+      "html": "<div class=\"ds-ring-stage\"><div class=\"ds-ring\"></div></div>",
+      "css": ".ds-ring-stage{display:grid;place-items:center;width:200px;height:200px;background:rgba(6,6,8,0.7)}.ds-ring{width:156px;height:156px;border-radius:50%;border:1px solid rgba(255,255,255,0.55);box-shadow:0 0 0 1px rgba(0,0,0,0.35),0 18px 48px rgba(0,0,0,0.45);animation:ds-ring-wait 2.6s ease-in-out infinite}@keyframes ds-ring-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.06);opacity:0.55}}@media (prefers-reduced-motion:reduce){.ds-ring{animation:none}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Butler in the Dark Room",
+    "overview": "NEXUS lives on top of someone else's desktop, so its world is quiet, opaque and nearly colourless: pitch-black solid surfaces, white ink in three strengths, hairline 1px borders and 10px corners. The only illustration is the dotted particle orb (`frontend/src/avatar/dotted/`), which morphs into a named shape for each thing NEXUS is doing. Everything else steps back so the orb and the words can carry the meaning.\n\nThe system is two token layers in one file, `frontend/src/theme/tokens.css`: legacy `--nx-*` values that existing views use, and `--ui-*` semantic roles that new CSS uses. Both a solid dark theme (default) and a solid light theme exist; every text/surface pair is checked against WCAG 2.2 AA by `scripts/check-theme-contrast.mjs` in CI. Stage overlays (`--stage-*`) stay solid dark in both themes because they must read on any wallpaper.\n\nThe first-run onboarding (`frontend/src/setup/`) is the documented surface pattern for teaching on the real desktop: a veil, a spotlight and ring at the orb's true position, one floating coach card, and a single authored handoff moment.",
+    "keyCharacteristics": [
+      "Opaque, near-black surfaces in themed windows; depth by tone steps, not translucency.",
+      "White ink in three strengths does most of the work; Signal Blue marks active, selected and linked things.",
+      "1px hairline borders and 10px radii throughout.",
+      "The dotted orb is the only illustration and the visual identity.",
+      "Motion decelerates hard (exponential ease-out) and is calmed, never hidden, under reduced motion."
+    ],
+    "rules": [
+      {
+        "name": "The Ink Before Accent Rule",
+        "body": "On the onboarding surface the primary action is a white-ink fill with black text, not a blue fill; blue there is reserved for links, selection marks, the caret and focus. Other windows (sidebar, settings) fill active controls with Signal Blue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Solid Theme Rule",
+        "body": "Themed windows use opaque `--ui-surface-*` tokens (`--nx-glass-blur: none`). Stage chips and cards stay solid dark in both themes.",
+        "section": "colors"
+      },
+      {
+        "name": "The Ink Ladder Rule",
+        "body": "Hierarchy within a block is carried by the three ink strengths (primary, secondary, tertiary) before size or weight changes.",
+        "section": "typography"
+      },
+      {
+        "name": "The Veil Rule",
+        "body": "On the desktop, depth comes from the veil: a radial dim (black at 0.86 alpha in setup, 0.7 in the tour) that opens a soft-edged spotlight exactly where the real orb sits.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** use `--ui-*` semantic roles in new CSS and keep every new text/surface pair inside `scripts/check-theme-contrast.mjs`.",
+      "**Do** make the onboarding primary action white ink on black (dark theme), keeping blue there for links, selection and focus.",
+      "**Do** mark unfinished features with the outlined Beta pill.",
+      "**Do** use the dotted orb as the only illustration, and keep it visible (still frame) under reduced motion.",
+      "**Do** use `cubic-bezier(0.16, 1, 0.3, 1)` for onboarding travel and entrances, and give every travelling animation a fade-only reduced-motion path.",
+      "**Do** keep stage chips and cards solid dark in both themes."
+    ],
+    "donts": [
+      "**Don't** fill Beta or status tags with a colour wash; status is ink and outline colour.",
+      "**Don't** add illustrations, mascots or imagery beside the orb.",
+      "**Don't** let the coach card cover the ring or the real orb.",
+      "**Don't** use blue as a large surface fill; it belongs to controls, marks and tints."
+    ]
+  }
+}

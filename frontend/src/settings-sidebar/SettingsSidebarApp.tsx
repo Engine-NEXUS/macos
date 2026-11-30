@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useRef, Component, type ErrorInfo } from "react";
+import { OrbDesignsSection } from "./OrbDesignsSection";
 import { HandModeSection } from "./HandModeSection";
+import { ReminderSection } from "./ReminderSection";
 import { AgentWatchSection } from "./AgentWatchSection";
+import { AgentIslandSection } from "./AgentIslandSection";
 import { RoutingSection } from "./RoutingSection";
 import { invoke } from "@tauri-apps/api/core";
 import { useVoiceLockState, VoiceLockStatus, VerifiedSaveStatus } from "../settings/VoiceLockStatus";
@@ -21,11 +24,16 @@ import { useAssistant } from "../store/assistant";
 import { DockIcon } from "../sidebar/kit/DockButtons";
 import { applyThemePreference, normalizePreference, resolveThemeMode, type ThemePreference } from "../sidebar/theme";
 import "./hub/hub.css";
+
+/** macOS gets icon header controls; hub.css keys its grouped-list styles off data-platform (sidebar/main.tsx). */
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 import { HubHome, type HubPage } from "./hub/HubHome";
+import { FeaturesPage } from "./hub/FeaturesPage";
 import { ApiKeysPage } from "./hub/ApiKeysPage";
 import { MemoryPage } from "./hub/MemoryPage";
 import { WAKE_SOUNDS, clampWakeVolume, normalizeWakeSound } from "./wakeSounds";
 import { ActionsPage } from "./hub/ActionsPage";
+import { AlertsPage } from "./hub/AlertsPage";
 import { DeviceLinksPage } from "./hub/DeviceLinksPage";
 import { ActivityManagerPage } from "./hub/ActivityManagerPage";
 import { useAccounts, useInsights } from "./hub/useHubData";
@@ -109,6 +117,11 @@ interface Settings {
   memcoreSession?: boolean;
   memcoreHealth?: boolean;
   powerCommands?: boolean;
+  // Notification switches & privacy
+  notifyToast?: boolean;
+  notifyNative?: boolean;
+  notifyUrgent?: boolean;
+  notifyPrivacy?: "normal" | "private" | "hidden";
   // Command Hub theme (opaque "dark" default / "light"; no transparency)
   themeMode?: string;
   // Ghost vision provider order (auto = Groq → Gemini fallback)
@@ -121,6 +134,7 @@ interface Settings {
   ghostDepthAck?: boolean;
   sttConfidenceGate?: boolean;
   sttCommandHints?: boolean;
+  sttLiveCaptions?: boolean;
   wakeSeedOffsetMs?: number;
   wakeDspProfile?: string;
   wakeVerifyMode?: string;
@@ -143,6 +157,7 @@ interface Settings {
   handGestures?: boolean;
   handGesturesDesktop?: boolean;
   handFocusMode?: boolean;
+  reminderCountdown?: boolean;
   handFocusLowerApps?: boolean;
   handSensitivity?: number;
   // Ghost waves placement (ghost sessions reposition the orb window to this rect)
@@ -162,10 +177,8 @@ interface Settings {
   // Orb wakeup animation mode (1..5) & genesis mode (0..3)
   orbWakeupMode?: number;
   orbInteriorGenesis?: number;
-  // Orb morphology choices
-  orbThinkMode?: number;
-  orbSpeakMode?: number;
-  orbListenMode?: number;
+  // Activity -> orb design (empty = built-in mapping)
+  orbDesigns?: Record<string, string>;
   // TEMPORARY dev flag (remove before release): auto-open the calibrator
   // on boot for live cross-checks. Never part of the save flow.
   calibrationDevPersist?: boolean;
@@ -201,9 +214,6 @@ const DEFAULT_SETTINGS: Settings = {
   orbWakeupMode: 1,
   orbInteriorGenesis: 2,
   orbSize: 200,
-  orbThinkMode: 6,
-  orbSpeakMode: 2,
-  orbListenMode: 1,
   geminiApiKey: "",
   cerebrasApiKey: "",
   moonshineModel: "small_streaming",
@@ -216,6 +226,7 @@ const DEFAULT_SETTINGS: Settings = {
   ghostDepthAck: true,
   sttConfidenceGate: false,
   sttCommandHints: false,
+  sttLiveCaptions: false,
   wakeSeedOffsetMs: 0,
   wakeDspProfile: "legacy",
   wakeVerifyMode: "",
@@ -236,6 +247,7 @@ const DEFAULT_SETTINGS: Settings = {
   handGestures: true,
   handGesturesDesktop: false,
   handFocusMode: true,
+  reminderCountdown: true,
   handFocusLowerApps: true,
   handSensitivity: 0,
   wavesHorizontalPct: 0.5,
@@ -244,15 +256,21 @@ const DEFAULT_SETTINGS: Settings = {
   loadingHorizontalPct: 0.95,
   loadingVerticalPct: 0.05,
   loadingSize: 80,
-  orbColor: "#f2b859",
+  orbColor: "#ffffff",
+  notifyToast: true,
+  notifyNative: true,
+  notifyUrgent: true,
+  notifyPrivacy: "private",
   calibrationDevPersist: false,
 };
 
 const PAGE_TITLES: Record<HubPage, string> = {
   home: "Command Hub",
   keys: "API Keys",
+  features: "Features",
   memory: "Memory",
   actions: "Actions & Permissions",
+  alerts: "Alerts",
   "device-links": "Device Links",
   activity: "Activity Manager",
   audio: "Audio",
@@ -447,12 +465,24 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
       <header className="hx-header" data-tauri-drag-region>
         <div className="hx-header-left" data-tauri-drag-region>
           {page === "home" ? (
-            <button type="button" className="hx-header-btn" onClick={() => invoke("hide_settings_sidebar").catch(() => {})}>
-              Close
+            <button type="button" className="hx-header-btn" aria-label="Close Command Hub" onClick={() => invoke("hide_settings_sidebar").catch(() => {})}>
+              {IS_MAC ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                  <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" />
+                </svg>
+              ) : (
+                "Close"
+              )}
             </button>
           ) : (
-            <button type="button" className="hx-header-btn" onClick={() => setPage("home")}>
-              ‹ Back
+            <button type="button" className="hx-header-btn" aria-label="Back" onClick={() => setPage("home")}>
+              {IS_MAC ? (
+                <svg width="8" height="13" viewBox="0 0 8 13" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M6.5 1.5l-5 5 5 5" />
+                </svg>
+              ) : (
+                "‹ Back"
+              )}
             </button>
           )}
         </div>
@@ -467,8 +497,10 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
             <HubHome acc={acc} insights={insights} themeMode={themeMode} onTheme={handleTheme} onOpen={setPage} />
           )}
           {page === "keys" && <ApiKeysPage onChanged={() => setInsightsKey((k) => k + 1)} />}
+          {page === "features" && <FeaturesPage />}
           {page === "memory" && <MemoryPage onFlagChanged={(flag, on) => update(flag, on)} />}
           {page === "actions" && <ActionsPage />}
+          {page === "alerts" && <AlertsPage onSettingChanged={(k, v) => update(k as any, v as any)} />}
           {page === "device-links" && <DeviceLinksPage onOpenActivity={() => setPage("activity")} />}
           {page === "activity" && <ActivityManagerPage />}
           {page === "connections" && <><McpServersPanel /><RoutingSection settings={settings} update={update as (k: "routingMode" | "routingServerUrl", v: string) => void} /></>}
@@ -477,7 +509,7 @@ export function SettingsSidebarApp({ onDock: _onDock = () => {} }: { onDock?: (d
             <div className="hx-legacy">
               {page === "display" && <DisplayTab settings={settings} update={update} />}
               {page === "audio" && <AudioTab settings={settings} update={update} voiceLock={voiceLock} />}
-              {page === "advanced" && <><AgentWatchSection /><AdvancedSystemStatus /><AuthTab settings={settings} update={update} /></>}
+              {page === "advanced" && <><AgentIslandSection /><AgentWatchSection /><AdvancedSystemStatus /><AuthTab settings={settings} update={update} /></>}
             </div>
           )}
         </SubpageErrorBoundary>
@@ -669,34 +701,7 @@ function DisplayTab({ settings, update }: {
         </button>
       </div>
 
-      <div className="settings-section">
-        <div className="settings-section-title">3D Morphology Studio</div>
-        <div className="setting-desc" style={{ marginBottom: 10 }}>
-          Real-time particle dynamics.
-        </div>
-        <button
-          type="button"
-          className="settings-btn settings-btn--glass"
-          style={{
-            width: "100%",
-            padding: "10px 14px",
-            borderRadius: 10,
-            color: "var(--ui-text-primary)",
-            fontWeight: 600,
-            fontSize: 13,
-            cursor: "pointer",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 8,
-          }}
-          onClick={() => {
-            invoke("open_orb_studio_window").catch(() => {});
-          }}
-        >
-          ✦ Open Orb Customization Studio ›
-        </button>
-      </div>
+      <OrbDesignsSection value={settings.orbDesigns} onSaved={(m) => update("orbDesigns", m)} />
     </>
   );
 }
@@ -891,34 +896,9 @@ function AudioTab({ settings, update, voiceLock }: {
         </div>
       </div>
 
-      <div className="settings-section">
-        <div className="settings-section-title">Orb Visual Morphology</div>
-        <div className="setting-row" style={{ alignItems: "center" }}>
-          <div>
-            <div className="setting-label">Orb Animation</div>
-            <div className="setting-desc">3D WebGL particle morphologies</div>
-          </div>
-          <div className="setting-control">
-            <button
-              className="settings-btn settings-btn--glass"
-              style={{
-                background: "rgba(168, 85, 247, 0.15)",
-                borderColor: "rgba(168, 85, 247, 0.4)",
-                color: "#c084fc",
-                fontWeight: 600,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px"
-              }}
-              onClick={() => invoke("open_orb_studio_window").catch(() => {})}
-            >
-              ✦ Customize Orb
-            </button>
-          </div>
-        </div>
-      </div>
-
       <HandModeSection settings={settings} update={update} />
+
+      <ReminderSection settings={settings} update={update} />
 
       <div className="settings-section">
         <div className="settings-section-title">Personality & Tone</div>
@@ -1103,6 +1083,18 @@ function AudioTab({ settings, update, voiceLock }: {
               <option value="tiered">Tiered</option>
               <option value="off">Off</option>
             </select>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div>
+            <div className="setting-label">Live captions while you speak</div>
+            <div className="setting-desc">Shows your words on screen while you are still speaking, instead of only after you finish. With a Deepgram key it streams to Deepgram; with a Groq key it asks Groq every 1.5 seconds or so, only for commands longer than about 1.6 seconds (1 to 3 extra requests for a typical long command, none for short ones; capped at 600 a day); otherwise it needs the local speech server. Off when "Local speech only" is on, in meetings and in Ghost mode.</div>
+          </div>
+          <div className="setting-control">
+            <div
+              className={`settings-toggle ${settings.sttLiveCaptions ? "settings-toggle--on" : ""}`}
+              onClick={() => update("sttLiveCaptions", !settings.sttLiveCaptions)}
+            />
           </div>
         </div>
         <div className="setting-row">

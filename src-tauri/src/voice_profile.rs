@@ -44,7 +44,7 @@ fn profile_key() -> Option<crate::memcore::crypto::Key> {
     #[cfg(not(test))]
     {
         static KEY: once_cell::sync::Lazy<Option<crate::memcore::crypto::Key>> = once_cell::sync::Lazy::new(|| {
-            let entry = keyring::Entry::new("com.nexus.assistant", "voice_profile_data_key_v1").ok()?;
+            let entry = keyring::Entry::new(crate::app_dirs::APP_ID, "voice_profile_data_key_v1").ok()?;
             let decode = |encoded: &str| -> Option<crate::memcore::crypto::Key> {
                 if encoded.len() != crate::memcore::crypto::KEY_LEN * 2 { return None; }
                 let mut key = [0u8; crate::memcore::crypto::KEY_LEN];
@@ -62,7 +62,7 @@ fn profile_key() -> Option<crate::memcore::crypto::Key> {
             let encoded: String = key.iter().map(|value| format!("{value:02x}")).collect();
             entry.set_password(&encoded).ok()?;
             // Read through a fresh handle to reject a non-persistent backend.
-            let persisted = keyring::Entry::new("com.nexus.assistant", "voice_profile_data_key_v1").ok()?
+            let persisted = keyring::Entry::new(crate::app_dirs::APP_ID, "voice_profile_data_key_v1").ok()?
                 .get_password().ok()?;
             (persisted == encoded).then_some(key)
         });
@@ -127,10 +127,25 @@ pub const SOUND_ALIKES: &[&str] = &[
     "next us", "texas", "lexus", "plex us", "alex us", "nexus 6p",
 ];
 
+/// Default model identifier for legacy openWakeWord 96-dim profiles.
+pub const LEGACY_OWW_MODEL_ID: &str = "oww-96";
+pub const LEGACY_OWW_DIM: usize = 96;
+pub const MIN_ENROLLMENT_SNR_DB: f32 = 10.0;
+pub const MIN_ACTIVE_SPEECH_S: f32 = 0.6;
+pub const MAX_ZERO_RUN_SAMPLES: usize = 1600; // 100 ms @ 16 kHz
+
+fn default_model_id() -> String {
+    LEGACY_OWW_MODEL_ID.to_string()
+}
+
+fn default_embedding_dim() -> usize {
+    LEGACY_OWW_DIM
+}
+
 /// Voice profile metadata and embeddings. The disk representation is sealed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceProfile {
-    /// Enrolled embedding vectors (96-dimensional each)
+    /// Enrolled embedding vectors (dimension determined by `embedding_dim`)
     pub embeddings: Vec<Vec<f32>>,
     /// Cosine similarity threshold for acceptance
     pub threshold: f32,
@@ -142,11 +157,35 @@ pub struct VoiceProfile {
     pub created_at: i64,
     /// Profile last updated timestamp (Unix epoch seconds)
     pub updated_at: i64,
+    /// Identifier of the speaker encoder that produced `embeddings`
+    #[serde(default = "default_model_id")]
+    pub model_id: String,
+    /// Dimensionality of each embedding vector
+    #[serde(default = "default_embedding_dim")]
+    pub embedding_dim: usize,
+    /// Optional calibrated threshold for short (~1.28s) wake-trigger segments
+    #[serde(default)]
+    pub vt_threshold: Option<f32>,
+    /// Optional calibrated threshold for longer (2-6s) conversational turns
+    #[serde(default)]
+    pub turn_threshold: Option<f32>,
 }
 
 impl VoiceProfile {
-    /// Create a new empty voice profile.
+    /// Create a new empty voice profile with legacy 96-dim defaults.
+    #[cfg(test)] // only the tests build a profile without a model id
     pub fn new(threshold: f32) -> Self {
+        Self::new_with_model(threshold, None, None, default_model_id(), LEGACY_OWW_DIM)
+    }
+
+    /// Create a new empty voice profile bound to a specific speaker encoder.
+    pub fn new_with_model(
+        threshold: f32,
+        vt_threshold: Option<f32>,
+        turn_threshold: Option<f32>,
+        model_id: String,
+        embedding_dim: usize,
+    ) -> Self {
         VoiceProfile {
             embeddings: Vec::new(),
             threshold,
@@ -154,7 +193,19 @@ impl VoiceProfile {
             wake_variants: vec!["nexus".to_string()],
             created_at: chrono::Utc::now().timestamp(),
             updated_at: chrono::Utc::now().timestamp(),
+            model_id,
+            embedding_dim,
+            vt_threshold,
+            turn_threshold,
         }
+    }
+
+    pub fn effective_vt_threshold(&self) -> f32 {
+        self.vt_threshold.unwrap_or(self.threshold)
+    }
+
+    pub fn effective_turn_threshold(&self) -> f32 {
+        self.turn_threshold.unwrap_or(self.threshold)
     }
 
     /// Load a sealed profile. A valid legacy JSON profile is migrated in place.
@@ -230,13 +281,17 @@ impl VoiceProfile {
     }
 
     pub fn is_valid(&self) -> bool {
+        let valid_threshold = |t: f32| t.is_finite() && (DEFAULT_THRESHOLD..=0.95).contains(&t);
         self.num_clips >= MIN_ENROLLMENT_CLIPS
             && self.embeddings.len() >= MIN_ENROLLMENT_CLIPS
             && self.embeddings.len() <= MAX_ENROLLMENT_VECTORS
-            && self.threshold.is_finite()
-            && (DEFAULT_THRESHOLD..=0.95).contains(&self.threshold)
+            && (2..=4096).contains(&self.embedding_dim)
+            && !self.model_id.trim().is_empty()
+            && valid_threshold(self.threshold)
+            && self.vt_threshold.map_or(true, valid_threshold)
+            && self.turn_threshold.map_or(true, valid_threshold)
             && self.embeddings.iter().all(|v| {
-                v.len() == 96
+                v.len() == self.embedding_dim
                     && v.iter().all(|x| x.is_finite())
                     && v.iter().any(|x| *x != 0.0)
             })
@@ -244,18 +299,20 @@ impl VoiceProfile {
 
     /// Acceptance threshold configured by enrollment.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn acceptance_threshold(&self) -> f32 {
         self.threshold
     }
 
-    /// Classify one turn embedding against this profile.
+    /// Classify one turn embedding against this profile using `effective_turn_threshold`.
     pub fn classify_turn(&self, similarity: Option<f32>) -> TurnOwnership {
         let Some(similarity) = similarity else {
             return TurnOwnership::Uncertain;
         };
-        if similarity >= self.threshold {
+        let thr = self.effective_turn_threshold();
+        if similarity >= thr {
             TurnOwnership::Verified
-        } else if similarity >= self.threshold - TURN_REVIEW_MARGIN {
+        } else if similarity >= thr - TURN_REVIEW_MARGIN {
             TurnOwnership::Uncertain
         } else {
             TurnOwnership::Rejected
@@ -264,6 +321,7 @@ impl VoiceProfile {
 
     /// Get the number of enrolled embeddings.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn num_embeddings(&self) -> usize {
         self.embeddings.len()
     }
@@ -275,10 +333,122 @@ pub struct VoiceProfileStatus {
     pub enrolled: bool,
     pub num_clips: usize,
     pub threshold: f32,
+    pub vt_threshold: f32,
+    pub turn_threshold: f32,
+    pub model_id: String,
+    pub embedding_dim: usize,
     pub created_at: i64,
     pub updated_at: i64,
     pub wake_variants: Vec<String>,
     pub sound_alikes: Vec<String>,
+}
+
+/// Quality diagnostics for a single enrollment recording before acceptance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipQualityReport {
+    pub ok: bool,
+    pub reason: String,
+    pub duration_s: f32,
+    pub active_speech_s: f32,
+    pub snr_db: f32,
+    pub peak: f32,
+    pub max_zero_run: usize,
+}
+
+/// Flag Bluetooth HFP/SCO or narrow-band headset names without blocking USB/desktop mics.
+pub fn is_bluetooth_or_headset_mic_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    ["bluetooth", "airpods", "hands-free", "headset", "buds", "hfp", "sco"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+/// Validate a 16 kHz mono enrollment clip for dead mic, clipping, active duration, and SNR.
+pub fn validate_enrollment_clip(samples: &[f32], noise_floor_rms: Option<f32>) -> ClipQualityReport {
+    const SR: f32 = 16_000.0;
+    const FRAME: usize = 320; // 20 ms
+    let duration_s = samples.len() as f32 / SR;
+    if !(16_000..=128_000).contains(&samples.len())
+        || samples.iter().any(|s| !s.is_finite() || s.abs() > 1.0)
+    {
+        return ClipQualityReport {
+            ok: false,
+            reason: "invalid_duration_or_samples".to_string(),
+            duration_s,
+            active_speech_s: 0.0,
+            snr_db: 0.0,
+            peak: 0.0,
+            max_zero_run: 0,
+        };
+    }
+
+    let mut peak = 0.0f32;
+    let mut clipped = 0usize;
+    let mut max_zero_run = 0usize;
+    let mut cur_zero = 0usize;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        if a >= 0.99 {
+            clipped += 1;
+        }
+        if a <= 1e-6 {
+            cur_zero += 1;
+            if cur_zero > max_zero_run {
+                max_zero_run = cur_zero;
+            }
+        } else {
+            cur_zero = 0;
+        }
+    }
+
+    let frame_rms: Vec<f32> = samples
+        .chunks_exact(FRAME)
+        .map(|c| (c.iter().map(|&x| x * x).sum::<f32>() / FRAME as f32).sqrt())
+        .collect();
+    let mut sorted = frame_rms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let own_floor = sorted.get((sorted.len() / 5).saturating_sub(1)).copied().unwrap_or(0.0);
+    let ref_floor = noise_floor_rms.unwrap_or(own_floor).max(1e-5);
+    let speech_thr = (ref_floor * 2.5).max(0.005);
+
+    let active: Vec<f32> = frame_rms.iter().copied().filter(|&r| r > speech_thr).collect();
+    let active_speech_s = (active.len() * FRAME) as f32 / SR;
+    let speech_rms = if active.is_empty() {
+        0.0
+    } else {
+        (active.iter().map(|&r| r * r).sum::<f32>() / active.len() as f32).sqrt()
+    };
+    let snr_db = if speech_rms > 0.0 {
+        20.0 * (speech_rms / ref_floor).max(1e-6).log10()
+    } else {
+        0.0
+    };
+
+    let clip_ratio = clipped as f32 / samples.len() as f32;
+    let (ok, reason) = if max_zero_run >= MAX_ZERO_RUN_SAMPLES {
+        (false, "dead_mic_zeros")
+    } else if peak >= 0.99 || clip_ratio > 0.01 {
+        (false, "clipped_audio")
+    } else if active_speech_s < MIN_ACTIVE_SPEECH_S {
+        (false, "too_quiet_or_short")
+    } else if snr_db < MIN_ENROLLMENT_SNR_DB {
+        (false, "low_snr")
+    } else {
+        (true, "ok")
+    };
+
+    ClipQualityReport {
+        ok,
+        reason: reason.to_string(),
+        duration_s,
+        active_speech_s,
+        snr_db,
+        peak,
+        max_zero_run,
+    }
 }
 
 /// Compute cosine similarity between two vectors.
@@ -332,17 +502,49 @@ pub fn calibrate_owner_threshold(enrolled: &[Vec<f32>], held_out: &[Vec<f32>]) -
     if enrolled.len() < MIN_ENROLLMENT_CLIPS || held_out.len() < 2 {
         anyhow::bail!("Need at least three enrollment and two held-out recordings");
     }
-    let mut profile = VoiceProfile::new(DEFAULT_THRESHOLD);
+    let dim = enrolled[0].len();
+    if !(2..=4096).contains(&dim) {
+        anyhow::bail!("Invalid embedding dimension: {dim}");
+    }
+    let mut profile = VoiceProfile::new_with_model(
+        DEFAULT_THRESHOLD,
+        None,
+        None,
+        LEGACY_OWW_MODEL_ID.to_string(),
+        dim,
+    );
     profile.embeddings = enrolled.to_vec();
     profile.num_clips = enrolled.len();
-    if !profile.is_valid() || held_out.iter().any(|v| v.len() != 96 || v.iter().any(|x| !x.is_finite())) {
+    if !profile.is_valid()
+        || held_out
+            .iter()
+            .any(|v| v.len() != dim || v.iter().any(|x| !x.is_finite()))
+    {
         anyhow::bail!("Invalid calibration recordings");
     }
-    let min_owner = held_out.iter().map(|v| verify_speaker(&profile, v)).fold(f32::INFINITY, f32::min);
+    let min_owner = held_out
+        .iter()
+        .map(|v| verify_speaker(&profile, v))
+        .fold(f32::INFINITY, f32::min);
     if !min_owner.is_finite() || min_owner < DEFAULT_THRESHOLD + 0.05 {
         anyhow::bail!("Held-out owner recordings are inconsistent; record them again");
     }
     Ok((min_owner - 0.05).clamp(DEFAULT_THRESHOLD, 0.95))
+}
+
+/// Calibrate separate wake-trigger (`vt`) and conversational-turn (`turn`) thresholds.
+pub fn calibrate_dual_thresholds(
+    enrolled: &[Vec<f32>],
+    held_out_wake: &[Vec<f32>],
+    held_out_turn: &[Vec<f32>],
+) -> anyhow::Result<(f32, f32)> {
+    let vt_thr = calibrate_owner_threshold(enrolled, held_out_wake)?;
+    let turn_thr = if held_out_turn.len() >= 2 {
+        calibrate_owner_threshold(enrolled, held_out_turn)?
+    } else {
+        vt_thr
+    };
+    Ok((vt_thr, turn_thr))
 }
 
 /// Resolve the voice profile file path from the app data directory.
@@ -445,12 +647,36 @@ impl SpeakerVerifier {
         self.profile.as_ref().map(|p| p.is_valid()).unwrap_or(false)
     }
 
-    /// Enroll a speaker using the provided embedding vectors.
-    /// Each embedding is extracted from an enrollment clip.
+    /// Enroll a speaker using the provided embedding vectors (legacy 96-dim wrapper).
+    #[cfg(test)]
     pub fn enroll(
         &mut self,
         embeddings: Vec<Vec<f32>>,
         threshold: f32,
+        wake_variants: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let dim = embeddings.first().map(|v| v.len()).unwrap_or(LEGACY_OWW_DIM);
+        self.enroll_with_model(
+            embeddings,
+            threshold,
+            None,
+            None,
+            LEGACY_OWW_MODEL_ID.to_string(),
+            dim,
+            wake_variants,
+        )
+    }
+
+    /// Enroll a speaker using embeddings produced by a specific speaker encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll_with_model(
+        &mut self,
+        embeddings: Vec<Vec<f32>>,
+        threshold: f32,
+        vt_threshold: Option<f32>,
+        turn_threshold: Option<f32>,
+        model_id: String,
+        embedding_dim: usize,
         wake_variants: Vec<String>,
     ) -> anyhow::Result<()> {
         if embeddings.len() < MIN_ENROLLMENT_CLIPS {
@@ -461,16 +687,35 @@ impl SpeakerVerifier {
             ));
         }
 
-        if !threshold.is_finite() || !(DEFAULT_THRESHOLD..=0.95).contains(&threshold) {
+        let valid_t = |t: f32| t.is_finite() && (DEFAULT_THRESHOLD..=0.95).contains(&t);
+        if !valid_t(threshold)
+            || vt_threshold.map_or(false, |t| !valid_t(t))
+            || turn_threshold.map_or(false, |t| !valid_t(t))
+        {
             return Err(anyhow::anyhow!("Invalid speaker threshold"));
         }
-        if embeddings.iter().any(|v| v.len() != 96 || v.iter().any(|x| !x.is_finite()) || v.iter().all(|x| *x == 0.0)) {
+        if !(2..=4096).contains(&embedding_dim)
+            || model_id.trim().is_empty()
+            || embeddings.iter().any(|v| {
+                v.len() != embedding_dim
+                    || v.iter().any(|x| !x.is_finite())
+                    || v.iter().all(|x| *x == 0.0)
+            })
+        {
             return Err(anyhow::anyhow!("Invalid speaker embedding"));
         }
 
-        let mut profile = VoiceProfile::new(threshold);
+        let mut profile = VoiceProfile::new_with_model(
+            threshold,
+            vt_threshold,
+            turn_threshold,
+            model_id,
+            embedding_dim,
+        );
         for embedding in embeddings {
-            profile.add_embedding(embedding);
+            let norm = crate::speaker_encoder::l2_normalize(&embedding)
+                .ok_or_else(|| anyhow::anyhow!("Speaker embedding has zero norm"))?;
+            profile.add_embedding(norm);
         }
         profile.num_clips = profile.embeddings.len();
         if !wake_variants.is_empty() {
@@ -484,15 +729,29 @@ impl SpeakerVerifier {
     /// Verify a speaker embedding against the enrolled profile.
     /// Returns (similarity, is_verified).
     /// If no valid profile is enrolled, verification fails closed.
+    #[cfg(test)]
     pub fn verify(&self, embedding: &[f32]) -> (f32, bool) {
+        self.verify_for_model(embedding, None)
+    }
+
+    /// Verify against an explicit active `model_id` (fails closed on model mismatch).
+    pub fn verify_for_model(&self, embedding: &[f32], active_model_id: Option<&str>) -> (f32, bool) {
         match &self.profile {
             None => (f32::NEG_INFINITY, false),
             Some(profile) => {
                 if !profile.is_valid() {
                     return (f32::NEG_INFINITY, false);
                 }
+                if let Some(expected_id) = active_model_id {
+                    if profile.model_id != expected_id || embedding.len() != profile.embedding_dim {
+                        return (f32::NEG_INFINITY, false);
+                    }
+                } else if embedding.len() != profile.embedding_dim {
+                    return (f32::NEG_INFINITY, false);
+                }
                 let sim = verify_speaker(profile, embedding);
-                (sim, sim.is_finite() && sim >= profile.threshold)
+                let thr = profile.effective_vt_threshold();
+                (sim, sim.is_finite() && sim >= thr)
             }
         }
     }
@@ -879,5 +1138,85 @@ mod tests {
         let mut frames = vec![0.5; 16 * 96];
         frames[0] = f32::NAN;
         assert!(pool_speaker_frames(&frames).is_none());
+    }
+
+    #[test]
+    fn dynamic_embedding_dim_and_model_mismatch_fail_closed() {
+        let path = std::env::temp_dir().join(format!("nexus_dynamic_dim_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut verifier = SpeakerVerifier::for_enrollment(path.clone());
+        let mut e1 = vec![0.0f32; 256];
+        e1[0] = 1.0;
+        let mut e2 = vec![0.0f32; 256];
+        e2[0] = 0.99;
+        e2[1] = 0.14;
+        let mut e3 = vec![0.0f32; 256];
+        e3[0] = 0.98;
+        e3[2] = 0.19;
+
+        verifier
+            .enroll_with_model(
+                vec![e1.clone(), e2, e3],
+                0.62,
+                Some(0.60),
+                Some(0.66),
+                "onnx-abc123def456".to_string(),
+                256,
+                vec!["nexus".to_string()],
+            )
+            .unwrap();
+
+        let reloaded = SpeakerVerifier::new(path.clone()).unwrap();
+        let p = reloaded.profile().unwrap();
+        assert_eq!(p.embedding_dim, 256);
+        assert_eq!(p.model_id, "onnx-abc123def456");
+        assert!((p.effective_vt_threshold() - 0.60).abs() < 1e-5);
+        assert!((p.effective_turn_threshold() - 0.66).abs() < 1e-5);
+
+        assert!(reloaded.verify_for_model(&e1, Some("onnx-abc123def456")).1);
+        assert!(!reloaded.verify_for_model(&e1, Some("onnx-other999")).1);
+        assert!(!reloaded.verify_for_model(&vec![1.0; 96], Some("onnx-abc123def456")).1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn validate_enrollment_clip_rejects_bad_audio_and_accepts_clean_speech() {
+        // Dead mic (flat zeros)
+        let zeros = vec![0.0f32; 24_000];
+        let rep = validate_enrollment_clip(&zeros, Some(0.001));
+        assert!(!rep.ok);
+        assert_eq!(rep.reason, "dead_mic_zeros");
+
+        // Clipped audio
+        let clipped: Vec<f32> = (0..24_000).map(|i| if i % 2 == 0 { 0.995 } else { -0.995 }).collect();
+        let rep = validate_enrollment_clip(&clipped, Some(0.001));
+        assert!(!rep.ok);
+        assert_eq!(rep.reason, "clipped_audio");
+
+        // Low SNR (speech barely above noisy floor: 9.0 dB < 10.0 dB)
+        let noisy: Vec<f32> = (0..24_000)
+            .map(|i| 0.12 * ((i as f32 * 0.37).sin()))
+            .collect();
+        let rep = validate_enrollment_clip(&noisy, Some(0.03));
+        assert!(!rep.ok);
+        assert_eq!(rep.reason, "low_snr");
+
+        // Clean speech burst (> 0.6s active speech, SNR > 10 dB)
+        let mut clean = vec![0.0005f32; 32_000];
+        for i in 4_000..24_000 {
+            clean[i] = 0.15 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin();
+        }
+        let rep = validate_enrollment_clip(&clean, Some(0.001));
+        assert!(rep.ok, "unexpected failure: {:?}", rep);
+        assert!(rep.snr_db >= 20.0);
+        assert!(rep.active_speech_s >= 1.0);
+    }
+
+    #[test]
+    fn bluetooth_mic_name_detector_flags_sco_and_allows_usb_or_builtin() {
+        assert!(is_bluetooth_or_headset_mic_name("AirPods Pro Hands-Free AG Audio"));
+        assert!(is_bluetooth_or_headset_mic_name("WH-1000XM5 Bluetooth Headset"));
+        assert!(!is_bluetooth_or_headset_mic_name("MacBook Pro Microphone"));
+        assert!(!is_bluetooth_or_headset_mic_name("Blue Yeti USB Microphone"));
     }
 }

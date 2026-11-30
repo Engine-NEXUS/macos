@@ -17,6 +17,12 @@ pub const WEBHOOK_PORT: u16 = 39220;
 const MAX_BODY: usize = 8192;
 /// A Stop hook posts the agent's final message, which can be long. Only `/agent-event` may send this much.
 const MAX_AGENT_BODY: usize = 64 * 1024;
+/// A permission request carries the whole tool input (a Write's file text can be long). Over the cap the request is
+/// refused and the agent simply asks in its own terminal.
+const MAX_APPROVAL_BODY: usize = 256 * 1024;
+/// At most this many connections are served at once: a permission request is held open for up to 108 s, and a runaway
+/// local sender must not be able to spawn threads without end.
+const MAX_CONNECTIONS: usize = 32;
 const TOKEN_SERVICE: &str = "webhook";
 
 /// Get-or-create the webhook bearer token (keychain-stored).
@@ -71,6 +77,8 @@ fn body_limit(head: &str) -> usize {
     let path = target.split('?').next().unwrap_or("");
     if path == "/agent-event" {
         MAX_AGENT_BODY
+    } else if path == "/agent-approval" {
+        MAX_APPROVAL_BODY
     } else {
         MAX_BODY
     }
@@ -143,6 +151,7 @@ fn handle_conn(
     mut stream: std::net::TcpStream,
     token: &str,
     agent_token: &str,
+    on_agent: impl Fn(&crate::agent_hooks::ParsedEvent),
 ) -> Option<String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -191,10 +200,48 @@ fn handle_conn(
         respond(&mut stream, 200, r#"{"ok":true,"service":"nexus-webhook"}"#);
         return None;
     }
+    if req.path == "/agent-approval" {
+        // A permission request: held open until the island's Allow / Deny, or until the wait runs out. The reply body
+        // is exactly the line the agent expects on stdout (empty = print nothing = the agent asks in its terminal).
+        if !(req.method == "POST" && bearer_ok(&req.auth, agent_token)) {
+            respond(&mut stream, 401, r#"{"error":"unauthorized"}"#);
+            return None;
+        }
+        // the agent stops its hook when the question is answered in the agent itself: the closed connection clears the card
+        let probe = stream.try_clone().ok();
+        let alive = move || probe.as_ref().is_none_or(|p| !crate::agent_monitor::peer_closed(p));
+        let line = crate::agent_monitor::handle_approval(&req.query, &req.body, &alive);
+        respond(&mut stream, 200, &line);
+        return None;
+    }
     if req.path == "/agent-event" {
         // An agent's Stop hook says "claude stopped". Its own token (never the /trigger one), a body of two
         // words, and nothing that can run a command: see agent_hooks.
         let ok = req.method == "POST" && bearer_ok(&req.auth, agent_token);
+        if !ok && crate::agent_monitor::query_value(&req.query, "event") == Some("pretool") {
+            // the hook script prints this reply to the agent: keep it a plain {} (the status is still 401)
+            respond(&mut stream, 401, "{}");
+            return None;
+        }
+        if ok {
+            // the agent monitor (island, screen hold) sees every event, including the ones only it uses
+            crate::agent_monitor::ingest(&req.query, &req.body);
+            if crate::agent_monitor::is_monitor_only(&req.query) {
+                // A "pretool" hook prints this reply as its own answer to the agent. While the battery guard has a stop
+                // order, Claude Code's hook gets the order (stop, with the reason); otherwise the neutral reply.
+                let reply = if crate::agent_monitor::query_value(&req.query, "event") == Some("pretool") {
+                    crate::battery_guard::stop_reply_for(
+                        crate::agent_monitor::query_value(&req.query, "agent").unwrap_or(""),
+                        crate::agent_hooks::now_ms(),
+                    )
+                } else {
+                    None
+                };
+                let neutral = if crate::agent_monitor::query_value(&req.query, "event") == Some("pretool") { "{}" } else { r#"{"ok":true}"# };
+                respond(&mut stream, 200, reply.as_deref().unwrap_or(neutral));
+                return None;
+            }
+        }
         let (code, reply, event) = crate::agent_hooks::route_event(ok, &req.query, &req.body);
         if let Some(mut ev) = event {
             // Antigravity and Aider name a file the final text is read from (path-checked, size-capped)
@@ -210,6 +257,7 @@ fn handle_conn(
                 ev.info.fully_idle,
                 ev.tail.as_ref().map_or(0, |t| t.len())
             );
+            on_agent(&ev);
             crate::agent_hooks::record_event_at(ev.agent, ev.kind, crate::agent_hooks::now_ms(), ev.tail, ev.info);
         }
         respond(&mut stream, code, reply);
@@ -255,6 +303,7 @@ pub fn spawn_listener<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             let token = webhook_token();
             let agent_token = crate::agent_hooks::agent_event_token();
             tracing::info!("webhook: listening on 127.0.0.1:{} (localhost only)", WEBHOOK_PORT);
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let peer_local = stream
@@ -264,24 +313,39 @@ pub fn spawn_listener<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
                 if !peer_local {
                     continue;
                 }
-                if let Some(transcript) = handle_conn(stream, &token, &agent_token) {
-                    tracing::info!(
-                        "webhook: trigger {:?}...",
-                        transcript.chars().take(60).collect::<String>()
-                    );
-                    if let Ok(dir) = app.path().app_data_dir() {
-                        crate::diary::log_event(&dir, "webhook", &transcript);
+                // One thread per connection: a held-open permission request must not stall every other hook.
+                if active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
+                let (app, token, agent_token, done) = (app.clone(), token.clone(), agent_token.clone(), active.clone());
+                let spawned = std::thread::Builder::new().name("webhook-conn".into()).spawn(move || {
+                    if let Some(transcript) = handle_conn(stream, &token, &agent_token, |ev| crate::agent_lifecycle_runtime::record_hook(&app, ev)) {
+                        tracing::info!(
+                            "webhook: trigger {:?}...",
+                            transcript.chars().take(60).collect::<String>()
+                        );
+                        if let Ok(dir) = app.path().app_data_dir() {
+                            crate::diary::log_event(&dir, "webhook", &transcript);
+                        }
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = crate::orchestrator::process_transcript(
+                                app_c,
+                                transcript,
+                                None,
+                                None,
+                            )
+                            .await;
+                        });
                     }
-                    let app_c = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = crate::orchestrator::process_transcript(
-                            app_c,
-                            transcript,
-                            None,
-                            None,
-                        )
-                        .await;
-                    });
+                    done.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+                if spawned.is_err() {
+                    // the closure never ran: undo the count here
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!("webhook: could not start a connection thread");
                 }
             }
         })
@@ -357,7 +421,7 @@ mod agent_event_http_tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_conn(stream, "trigger-token", "agent-token")
+            handle_conn(stream, "trigger-token", "agent-token", |_| {})
         });
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(request.as_bytes()).unwrap();
@@ -374,6 +438,85 @@ mod agent_event_http_tests {
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// A real permission request over a real socket, the way the agent hook sends it.
+    fn approval_conn(session: &str) -> (std::thread::JoinHandle<Option<String>>, std::net::TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_conn(stream, "trigger-token", "agent-token", |_| {})
+        });
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let body = format!(r#"{{"session_id":"{session}","tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#);
+        c.write_all(post("/agent-approval?agent=claude", "agent-token", &body).as_bytes()).unwrap();
+        (server, c)
+    }
+
+    fn pending_for(session: &str) -> Option<u64> {
+        crate::agent_monitor::snapshot_now().approvals.iter().find(|a| a.agent == "claude" && a.summary == "ls" && crate::agent_monitor::approval_session_is(a.id, session)).map(|a| a.id)
+    }
+
+    fn wait_pending(session: &str) -> u64 {
+        for _ in 0..200 {
+            if let Some(id) = pending_for(session) {
+                return id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the request never reached the bar");
+    }
+
+    #[test]
+    fn a_card_goes_when_the_agent_hangs_up_its_hook_and_the_agent_is_told_nothing() {
+        let (server, client) = approval_conn("hangup-1");
+        let id = wait_pending("hangup-1");
+        let t0 = std::time::Instant::now();
+        drop(client); // the agent was answered in its own terminal and stopped its hook
+        assert_eq!(server.join().unwrap(), None);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3), "gone at once, not after the 108 s wait");
+        assert!(!crate::agent_monitor::snapshot_now().approvals.iter().any(|a| a.id == id), "the card left the bar");
+    }
+
+    #[test]
+    fn a_click_on_the_bar_still_reaches_the_agent_through_the_same_door() {
+        let (server, mut client) = approval_conn("click-1");
+        let id = wait_pending("click-1");
+        assert!(crate::agent_monitor::agent_approval_decide(id, "allow".into()));
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        server.join().unwrap();
+        assert!(out.contains("200") && out.contains("allow"), "{out}");
+    }
+
+    /// The battery guard's stop order travels through the same door as every tool-call hook: while it is active the
+    /// answer to Claude Code's "pretool" hook is the stop order (the script prints it), otherwise a neutral `{}`.
+    #[test]
+    fn the_pretool_hook_is_answered_with_the_battery_stop_order_only_while_one_is_active() {
+        crate::battery_guard::clear_stop_order();
+        let ask = |agent: &str| call(post(&format!("/agent-event?agent={agent}&event=pretool"), "agent-token", r#"{"tool_name":"Bash","session_id":"s1"}"#));
+        let (code, body) = ask("claude");
+        assert_eq!((code, body.trim()), (200, "{}"), "no order: a neutral answer the agent ignores");
+        crate::battery_guard::set_stop_order("The battery is at 5 percent and the laptop is about to power off.", crate::agent_hooks::now_ms());
+        let (code, body) = ask("claude");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(body.trim()).expect("the answer is JSON");
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("5 percent"), "the agent is told why");
+        assert!(v.get("continue").is_none(), "the first answers only tell the agent; the hard stop comes 15 seconds later");
+        let (_, other) = ask("cursor");
+        assert_eq!(other.trim(), "{}", "an agent whose stop is not verified is never answered with it");
+        // a posttool event, with the order active, is still a plain acknowledgement
+        let (_, post_body) = call(post("/agent-event?agent=claude&event=posttool", "agent-token", "{}"));
+        assert_eq!(post_body.trim(), r#"{"ok":true}"#);
+        // a wrong token never sees the order
+        let (code, denied) = call(post("/agent-event?agent=claude&event=pretool", "trigger-token", "{}"));
+        assert_eq!(code, 401);
+        assert_eq!(denied.trim(), "{}", "an unauthorised tool-call hook gets a plain empty object, never an error body or the order");
+        crate::battery_guard::clear_stop_order();
+        let (_, after) = ask("claude");
+        assert_eq!(after.trim(), "{}", "cleared: neutral again");
     }
 
     #[test]
@@ -492,7 +635,7 @@ mod agent_script_tests {
     #[test]
     fn the_generated_script_posts_the_right_request_through_cmd_and_curl() {
         let Some(request) = run_script(&["claude", "notification"], None) else { return };
-        assert!(request.starts_with("POST /agent-event?agent=claude&event=notification HTTP/1.1"), "{request}");
+        assert!(request.starts_with("POST /agent-event?agent=claude&event=notification"), "{request}");
         assert!(request.to_lowercase().contains("authorization: bearer agent-token"), "{request}");
         let ev = parse_event(query_of(&request), body_of(&request)).expect("a valid event");
         assert_eq!((ev.agent, ev.kind, ev.tail), (Agent::Claude, EventKind::Notification, None), "{request}");
@@ -538,7 +681,7 @@ mod agent_script_tests {
         let cwd = std::env::temp_dir().join(format!("nexus aider (x86) {}", std::process::id()));
         std::fs::create_dir_all(&cwd).unwrap();
         let Some((request, out)) = run_script_full(&["aider", "stop"], None, Some(&cwd)) else { return };
-        assert!(request.starts_with("POST /agent-event?agent=aider&event=stop HTTP/1.1"), "{request}");
+        assert!(request.starts_with("POST /agent-event?agent=aider&event=stop"), "{request}");
         assert_eq!(out.trim(), "{}");
         let ev = parse_event(query_of(&request), body_of(&request)).expect("a valid event");
         assert_eq!((ev.agent, ev.kind), (Agent::Aider, EventKind::Stop));

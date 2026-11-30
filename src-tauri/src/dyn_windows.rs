@@ -41,10 +41,12 @@ impl WindowConfig {
 
     pub fn setup() -> Self {
         Self {
+            // Opened through `commands::open_setup_window`, which then covers the primary monitor: the
+            // onboarding is a spotlight tour drawn over the whole desktop (transparent, no shadow).
             label: "setup", title: "NEXUS Setup", url: "setup.html",
             width: 520., height: 680., min_width: None, min_height: None,
             resizable: false, decorations: false, transparent: true,
-            always_on_top: false, skip_taskbar: false, shadow: true,
+            always_on_top: false, skip_taskbar: false, shadow: false,
             focus: true, center: true, hidden_title: true,
         }
     }
@@ -96,6 +98,30 @@ impl WindowConfig {
     }
 
     /// The place card: a 315 px column (`?pin=place`), frameless glass, placed by `panel_layout`.
+    /// The five-second alert toast (notify_toast.rs): frameless, transparent, topmost, never focused. Sized and
+    /// placed by Rust at show time.
+    pub fn notify_toast() -> Self {
+        Self {
+            label: "notify-toast", title: "NEXUS Alert", url: "notify-toast.html",
+            width: 520., height: 520., min_width: None, min_height: None,
+            resizable: false, decorations: false, transparent: true,
+            always_on_top: true, skip_taskbar: true, shadow: false,
+            focus: false, center: false, hidden_title: true,
+        }
+    }
+
+    /// The Agent Island (agent_island.rs): a pill of agent logos at the top of the screen that expands on hover or a
+    /// permission request. Sized and placed by Rust, shown without focus.
+    pub fn agent_island() -> Self {
+        Self {
+            label: "agent-island", title: "NEXUS Agents", url: "agent-island.html",
+            width: 760., height: 430., min_width: None, min_height: None,
+            resizable: false, decorations: false, transparent: true,
+            always_on_top: true, skip_taskbar: true, shadow: false,
+            focus: false, center: false, hidden_title: true,
+        }
+    }
+
     pub fn place_card() -> Self {
         Self {
             label: "place-card", title: "NEXUS Place", url: "sidebar.html?pin=place",
@@ -158,18 +184,6 @@ impl WindowConfig {
             focus: false, center: false, hidden_title: true,
         }
     }
-
-    /// Orb Customization Studio window — 800px wide (twice Settings width),
-    /// positioned to the left of the Settings sidebar.
-    pub fn orb_studio() -> Self {
-        Self {
-            label: "orb-studio", title: "NEXUS Orb Studio", url: "orb-studio.html",
-            width: 800., height: 980., min_width: Some(720.), min_height: Some(600.),
-            resizable: true, decorations: false, transparent: true,
-            always_on_top: true, skip_taskbar: false, shadow: true,
-            focus: true, center: false, hidden_title: true,
-        }
-    }
 }
 
 /// Get an existing window, or create it on-demand if it doesn't exist.
@@ -229,17 +243,26 @@ pub fn get_or_create_window<R: Runtime>(
         // (sidebar_backdrop.rs -> `sidebar:backdrop` -> `.sidebar-card::after`).
         let is_glass_window = matches!(
             config.label,
-            "sidebar" | "architect-map" | "maps-panel" | "place-card" | "calibrate-toolbar" | "settings" | "setup" | "orb-studio"
+            "sidebar" | "architect-map" | "maps-panel" | "place-card" | "notify-toast" | "agent-island" | "calibrate-toolbar" | "settings" | "setup"
         );
         if is_glass_window {
-            crate::dwm_corners::round_corners(&win);
+            if config.label == "agent-island" {
+                // the island draws its own rounded shape inside a larger transparent window: no OS corner or border
+                crate::dwm_corners::no_frame(&win);
+            } else {
+                crate::dwm_corners::round_corners(&win);
+            }
 
             if let Ok(hwnd) = win.hwnd() {
                 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY};
                 use windows::Win32::Foundation::HWND;
-                // WDA_EXCLUDEFROMCAPTURE is 0x00000011 (17)
-                unsafe {
-                    let _ = SetWindowDisplayAffinity(HWND(hwnd.0 as _), WINDOW_DISPLAY_AFFINITY(17));
+                // WDA_EXCLUDEFROMCAPTURE is 0x00000011 (17). NEXUS_ISLAND_DEBUG=1 leaves the Agent Island capturable so a
+                // desktop screenshot (the island e2e script) can see what is really drawn.
+                let debug_island = config.label == "agent-island" && std::env::var_os("NEXUS_ISLAND_DEBUG").is_some();
+                if !debug_island {
+                    unsafe {
+                        let _ = SetWindowDisplayAffinity(HWND(hwnd.0 as _), WINDOW_DISPLAY_AFFINITY(17));
+                    }
                 }
             }
         } else {
@@ -256,18 +279,30 @@ pub fn get_or_create_window<R: Runtime>(
         if config.label == "sidebar" {
             // NOTE: loading-indicator deliberately does NOT get vibrancy —
             // it must be fully transparent with no blur (per user spec).
-            use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-            let _ = apply_vibrancy(
-                &win,
-                NSVisualEffectMaterial::Sidebar,
-                Some(NSVisualEffectState::Active),
-                Some(20.0),
-            );
+            apply_sidebar_vibrancy(&win);
         }
     }
 
     tracing::info!("dyn_windows: '{}' window created", config.label);
     Ok(win)
+}
+
+/// Put the native Sidebar material behind the Command Hub (its CSS is translucent on macOS, see hub.css).
+/// AppKit only accepts this on the main thread; windows are created and shown from hotkey/IPC threads, where
+/// `apply_vibrancy` returns `NotMainThread` and the panel used to show the desktop through it unblurred.
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_sidebar_vibrancy<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    let w = win.clone();
+    let queued = win.run_on_main_thread(move || {
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+        match apply_vibrancy(&w, NSVisualEffectMaterial::Sidebar, Some(NSVisualEffectState::Active), Some(20.0)) {
+            Ok(()) => tracing::info!("vibrancy: sidebar material applied"),
+            Err(e) => tracing::warn!("vibrancy: sidebar material failed: {e}"),
+        }
+    });
+    if let Err(e) = queued {
+        tracing::warn!("vibrancy: could not reach the main thread: {e}");
+    }
 }
 
 /// Destroy a window and its WebView2 process tree.
@@ -278,7 +313,7 @@ pub fn get_or_create_window<R: Runtime>(
 /// panel resident (hide instead of destroy) so UI changes can be
 /// cross-checked live without rebuilding + relaunching nexus. FLIP TO
 /// FALSE BEFORE ANY RELEASE BUILD.
-const DEV_KEEP_WINDOWS_ALIVE: bool = true;
+const DEV_KEEP_WINDOWS_ALIVE: bool = false;
 
 pub fn destroy_window<R: Runtime>(
     app: &tauri::AppHandle<R>,

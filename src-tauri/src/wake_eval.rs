@@ -672,3 +672,41 @@ mod tests {
         assert!(silent.iter().all(|f| f.is_none()));
     }
 }
+
+// ── Speaker check (Voice Lock) measurement ──────────────────────────────────
+
+/// Speaker embeddings from the live Voice Lock pipeline (same window, models and pooling as
+/// enrollment and the turn check), one per clip; `None` where a clip yields none.
+pub fn speaker_embeddings(clips: &[Vec<f32>]) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+    let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+    crate::wakeword_oww::speaker_embeddings_each(&resources, clips)
+}
+
+/// Speaker embeddings from an explicit dedicated ONNX speaker model (`--speaker-model`),
+/// using the exact Kaldi 80-bin fbank + CMVN pipeline from `speaker_encoder.rs`.
+pub fn speaker_embeddings_with_model(
+    model_path: &Path,
+    clips: &[Vec<f32>],
+) -> anyhow::Result<Vec<Option<Vec<f32>>>> {
+    let mut encoder = crate::speaker_encoder::SpeakerEncoder::load(model_path)?;
+    Ok(clips
+        .iter()
+        .map(|clip| {
+            let relevant = crate::voice_profile::speaker_audio_window(clip).unwrap_or(clip);
+            encoder.extract_embedding(relevant).ok()
+        })
+        .collect())
+}
+
+/// The threshold enrollment would store for these clips (the app's own calibration rule).
+pub fn speaker_threshold(enrolled: &[Vec<f32>], held_out: &[Vec<f32>]) -> anyhow::Result<f32> {
+    crate::voice_profile::calibrate_owner_threshold(enrolled, held_out)
+}
+
+/// The score Voice Lock compares with the threshold: best cosine against the enrolled vectors.
+pub fn speaker_score(enrolled: &[Vec<f32>], embedding: &[f32]) -> f32 {
+    enrolled
+        .iter()
+        .map(|v| crate::voice_profile::cosine_similarity(v, embedding))
+        .fold(f32::NEG_INFINITY, f32::max)
+}
