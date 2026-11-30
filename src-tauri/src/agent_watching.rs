@@ -113,7 +113,8 @@ pub(crate) struct SessionRef {
 pub(crate) fn is_agent_process(p: &ProcSnap, words: &[&str]) -> bool {
     let first = p.cmd.trim_start().trim_start_matches('"');
     let first = first.split(['"', ' ']).next().unwrap_or("");
-    let program = first.rsplit([std::path::MAIN_SEPARATOR, '/']).next().unwrap_or("");
+    // Both separators on every OS: a command line can carry either, whatever the host.
+    let program = first.rsplit(['\\', '/']).next().unwrap_or("");
     let direct = |s: &str| words.iter().any(|w| s.contains(w));
     if direct(&p.name) || direct(program) {
         return true;
@@ -132,7 +133,7 @@ pub(crate) fn is_agent_process(p: &ProcSnap, words: &[&str]) -> bool {
         let script = rest.split_whitespace().find(|a| !a.starts_with('-')).unwrap_or("").trim_matches('"');
         // A hidden folder in the path (`.claude`, `.codex`: where worktrees, settings and caches live) is not the agent: a dev
         // server run from a `.claude` worktree is not Claude Code. Only the visible parts of the path are read.
-        let visible: Vec<&str> = script.split([std::path::MAIN_SEPARATOR, '/']).filter(|c| !c.starts_with('.')).collect();
+        let visible: Vec<&str> = script.split(['\\', '/']).filter(|c| !c.starts_with('.')).collect();
         return direct(&visible.join("/"));
     }
     false
