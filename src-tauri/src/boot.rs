@@ -129,6 +129,7 @@ pub fn needs_profile_reset(recorded_mode: Option<&str>, current_mode: &str) -> b
 /// True when the executable is the one inside an installed `.app` bundle (`NEXUS.app/Contents/MacOS/nexus`).
 /// A macOS login item must only point there: a dev build in `src-tauri/target/` registered as a LaunchAgent starts a
 /// stale binary at every login and asks for the Keychain password each time it is rebuilt.
+#[cfg(any(target_os = "macos", test))]
 pub fn runs_from_app_bundle(exe: &str) -> bool {
     exe.contains(".app/Contents/MacOS/")
 }
