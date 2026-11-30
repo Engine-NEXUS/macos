@@ -121,7 +121,27 @@ function has(cmd) {
 function hasNpm() { return has("npm"); }
 function hasCargo() { return has("cargo"); }
 function hasPython() { return has("python") || has("python3"); }
-function pythonCmd() { return has("python") ? "python" : "python3"; }
+/// macOS: the repo's .venv (see macVenvPython); Homebrew and uv Pythons refuse a global `pip install` (PEP 668).
+function pythonCmd() {
+  if (IS_MAC) return macVenvPython();
+  return has("python") ? "python" : "python3";
+}
+
+/// macOS: the speech server's packages live in the repo's .venv, which NEXUS looks for
+/// (src-tauri/src/mac_interpreters.rs). Returns the venv interpreter, creating the venv (Python 3.12 via uv when
+/// available) if needed, with pip inside it so every `python -m pip install` in this script works.
+function macVenvPython() {
+  const venv = join(ROOT, ".venv");
+  const py = join(venv, "bin", "python3");
+  if (!existsSync(py)) {
+    if (has("uv")) run("uv", ["venv", "--seed", "--python", "3.12", venv], { allowFail: true });
+    else run("python3", ["-m", "venv", venv], { allowFail: true });
+  }
+  if (existsSync(py) && !existsSync(join(venv, "bin", "pip")) && has("uv")) {
+    run("uv", ["pip", "install", "--python", py, "pip"], { allowFail: true, silent: true });
+  }
+  return py;
+}
 
 // `nexus notify <scenario>`: run one notification scenario in the RUNNING NEXUS (second launch with a private flag;
 // the running instance picks it up through its single-instance callback). Starts/stops/rebuilds nothing.
